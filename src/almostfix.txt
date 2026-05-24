@@ -1,0 +1,953 @@
+/**
+ * ============================================================
+ *  Industrial IoT – ESP32-S3  |  PlatformIO / Arduino
+ * ============================================================
+ *  Hardware  : W5500, MAX6675, MPU6050, microSD
+ *
+ *  ┌─────────────────────────────────────────────────────┐
+ *  │  MULTI-SPI ARCHITECTURE (3 independent SPI buses)   │
+ *  ├──────────────┬───────────────────────────────────────┤
+ *  │  Bus         │  Device   SCK  MOSI MISO  CS          │
+ *  ├──────────────┼───────────────────────────────────────┤
+ *  │  SPI2(FSPI)  │  W5500    12   11   13    17          │
+ *  │  SPI3(HSPI)  │  SD card  14   15   2     10          │
+ *  │  SW-SPI      │  MAX6675  39   --   41    16          │
+ *  │  I2C         │  MPU6050  SCL=5     SDA=4             │
+ *  └──────────────┴───────────────────────────────────────┘
+ *
+ *  Each SPI bus has its own SPIClass instance and its own mutex.
+ *  No shared-bus contention possible between W5500, SD, MAX6675.
+ *
+ *  Features  : Modbus TCP (eModbus), CSV logger, FreeRTOS
+ * ============================================================
+ */
+
+// ─────────────────────────────────────────────────────────────
+//  INCLUDES
+// ─────────────────────────────────────────────────────────────
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+
+// Sensors
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <max6675.h>
+
+// Ethernet / Modbus
+// <Ethernet.h> included explicitly so Ethernet.init() is visible
+// before the eModbus header is processed.
+#include <Ethernet.h>
+#include "ModbusServerEthernet.h"
+
+// SD
+#include <SD.h>
+
+// FreeRTOS
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+
+// Elegant OTA
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <WebServer.h>
+#include <ElegantOTA.h>
+#include <Preferences.h>
+#include "Global.h"
+
+const char *ssid = "TP-Link_BE60";
+const char *password = "24150224";
+static const char *OTA_USER = "admin";
+static const char *OTA_PASS = "admin";
+
+WebServer server(80);
+Preferences preferences;
+
+// ─────────────────────────────────────────────────────────────
+//  PIN DEFINITIONS
+// ─────────────────────────────────────────────────────────────
+
+// I2C ── MPU6050
+#define PIN_I2C_SDA 4
+#define PIN_I2C_SCL 5
+
+// SPI2 (FSPI) ── W5500 Ethernet
+#define PIN_SCK_W5500 12
+#define PIN_MOSI_W5500 11
+#define PIN_MISO_W5500 13
+#define PIN_CS_W5500 17
+#define PIN_RST_W5500 18
+
+// SPI3 (HSPI) ── SD Card
+#define PIN_SCK_SD 14
+#define PIN_MOSI_SD 15
+#define PIN_MISO_SD 2
+#define PIN_CS_SD 10
+
+// SW-SPI ── MAX6675 (bit-banged by library, read-only, no MOSI)
+#define PIN_SCK_MAX6675 39
+#define PIN_MISO_MAX6675 41
+#define PIN_CS_MAX6675 16
+
+// ─────────────────────────────────────────────────────────────
+//  NETWORK CONFIG
+// ─────────────────────────────────────────────────────────────
+static const byte MAC_ADDR[] = {0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0x01};
+static const IPAddress STATIC_IP(192, 168, 1, 50);
+static const IPAddress GATEWAY(192, 168, 1, 1);
+static const IPAddress SUBNET(255, 255, 255, 0);
+static const IPAddress DNS_SERVER(8, 8, 8, 8);
+static const uint16_t DEFAULT_MODBUS_PORT = 502;
+
+// ─────────────────────────────────────────────────────────────
+//  HOLDING REGISTER MAP
+// ─────────────────────────────────────────────────────────────
+#define REG_TEMPERATURE 0 // °C   × 10, stored as int16 bits in uint16
+#define REG_VIB_X 1       // m/s² × 10, stored as int16 bits in uint16
+#define REG_VIB_Y 2
+#define REG_VIB_Z 3
+#define REG_STATUS_SYSTEM 4
+#define REG_ERROR_CODE 5
+#define REG_CONN_FLAG 6
+#define REG_RESERVED_7 7
+#define REG_RESERVED_8 8
+#define REG_RESERVED_9 9
+#define HOLDING_REG_SIZE 10
+
+// Status bits (REG_STATUS_SYSTEM)
+#define STATUS_SENSOR_OK 0x0001
+#define STATUS_SD_OK 0x0002
+#define STATUS_ETH_OK 0x0004
+#define STATUS_MODBUS_OK 0x0008
+
+// Error bits (REG_ERROR_CODE)
+#define ERR_NONE 0x0000
+#define ERR_MAX6675_FAIL 0x0001
+#define ERR_MPU6050_FAIL 0x0002
+#define ERR_SD_FAIL 0x0004
+#define ERR_ETH_FAIL 0x0008
+
+// ─────────────────────────────────────────────────────────────
+//  SPI BUS INSTANCES
+//
+//  ESP32-S3 SPI peripheral mapping:
+//    SPI2_HOST (index 1) → FSPI  → assigned to W5500
+//    SPI3_HOST (index 2) → HSPI  → assigned to SD card
+//
+//  MAX6675 uses the library's own bit-bang implementation;
+//  it drives GPIO pins directly and does NOT use SPIClass.
+// ─────────────────────────────────────────────────────────────
+SPIClass spi_eth(FSPI); // W5500  (FSPI)
+SPIClass spi_sd(HSPI);  // SD card (HSPI)
+
+// ─────────────────────────────────────────────────────────────
+//  SENSOR / SERVER OBJECTS
+// ─────────────────────────────────────────────────────────────
+// MAX6675(SCK, CS, MISO) – bit-bang on dedicated GPIO
+MAX6675 thermocouple(PIN_SCK_MAX6675, PIN_CS_MAX6675, PIN_MISO_MAX6675);
+Adafruit_MPU6050 mpu;
+ModbusServerEthernet MBserver;
+
+// ─────────────────────────────────────────────────────────────
+//  SHARED DATA
+// ─────────────────────────────────────────────────────────────
+volatile uint16_t holding_reg[HOLDING_REG_SIZE] = {0};
+
+volatile bool modbus_enabled = true;
+volatile bool modbus_running = false;
+uint8_t modbus_unit_id = 1;
+uint16_t modbus_port = DEFAULT_MODBUS_PORT;
+uint8_t modbus_max_clients = 4;
+uint16_t modbus_timeout_ms = 5000;
+uint8_t registered_modbus_unit_id = 0;
+
+// One mutex per resource – no single global SPI lock
+SemaphoreHandle_t xRegMutex = nullptr;    // holding_reg[]
+SemaphoreHandle_t xSpiEthMutex = nullptr; // spi_eth  / W5500
+SemaphoreHandle_t xSpiSdMutex = nullptr;  // spi_sd   / SD card
+SemaphoreHandle_t xSpiMaxMutex = nullptr; // bit-bang / MAX6675
+SemaphoreHandle_t xModbusMutex = nullptr; // MBserver start/stop/config
+
+// ─────────────────────────────────────────────────────────────
+//  CSV CONFIG
+// ─────────────────────────────────────────────────────────────
+static const char *LOG_FILE = "/SensorLog.csv";
+static const char *CSV_HEADER = "timestamp,temperature,vib_x,vib_y,vib_z,status,error\n";
+
+// ─────────────────────────────────────────────────────────────
+//  TASK HANDLES
+// ─────────────────────────────────────────────────────────────
+TaskHandle_t hTaskSensor = nullptr;
+TaskHandle_t hTaskModbus = nullptr;
+TaskHandle_t hTaskLogger = nullptr;
+TaskHandle_t hTaskEthernet = nullptr;
+TaskHandle_t hTaskOTA = nullptr;
+
+ModbusMessage FC03_ReadHoldingRegisters(ModbusMessage request);
+
+// ─────────────────────────────────────────────────────────────
+//  HELPER – uptime-based timestamp (replace with RTC/NTP later)
+// ─────────────────────────────────────────────────────────────
+static void get_timestamp(char *buf, size_t len)
+{
+  uint32_t s = millis() / 1000;
+  uint32_t h = s / 3600;
+  uint32_t m = (s % 3600) / 60;
+  uint32_t sec = s % 60;
+  snprintf(buf, len, "1970-01-01 %02lu:%02lu:%02lu",
+           (unsigned long)h, (unsigned long)m, (unsigned long)sec);
+}
+
+static bool isEthernetConnected()
+{
+  bool connected = false;
+  if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(50)) == pdTRUE)
+  {
+    connected = holding_reg[REG_CONN_FLAG] != 0;
+    xSemaphoreGive(xRegMutex);
+  }
+  return connected;
+}
+
+static bool startModbusServer()
+{
+  if (!modbus_enabled || !isEthernetConnected())
+  {
+    modbus_running = false;
+    if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(50)) == pdTRUE)
+    {
+      holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_MODBUS_OK;
+      xSemaphoreGive(xRegMutex);
+    }
+    return false;
+  }
+
+  if (xModbusMutex != nullptr)
+  {
+    xSemaphoreTake(xModbusMutex, portMAX_DELAY);
+  }
+
+  if (registered_modbus_unit_id != 0 && registered_modbus_unit_id != modbus_unit_id)
+  {
+    MBserver.unregisterWorker(registered_modbus_unit_id, READ_HOLD_REGISTER);
+  }
+  MBserver.registerWorker(modbus_unit_id, READ_HOLD_REGISTER, &FC03_ReadHoldingRegisters);
+  registered_modbus_unit_id = modbus_unit_id;
+
+  bool started = MBserver.start(modbus_port, modbus_max_clients, modbus_timeout_ms);
+  modbus_running = started;
+
+  if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    if (started)
+    {
+      holding_reg[REG_STATUS_SYSTEM] |= STATUS_MODBUS_OK;
+    }
+    else
+    {
+      holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_MODBUS_OK;
+    }
+    xSemaphoreGive(xRegMutex);
+  }
+
+  if (xModbusMutex != nullptr)
+  {
+    xSemaphoreGive(xModbusMutex);
+  }
+  return started;
+}
+
+static void stopModbusServer()
+{
+  if (xModbusMutex != nullptr)
+  {
+    xSemaphoreTake(xModbusMutex, portMAX_DELAY);
+  }
+
+  MBserver.stop();
+  modbus_running = false;
+
+  if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_MODBUS_OK;
+    xSemaphoreGive(xRegMutex);
+  }
+
+  if (xModbusMutex != nullptr)
+  {
+    xSemaphoreGive(xModbusMutex);
+  }
+}
+
+static bool restartModbusServer()
+{
+  stopModbusServer();
+  vTaskDelay(pdMS_TO_TICKS(100));
+  return startModbusServer();
+}
+
+static bool readRawFormArg(const char *name, String &value)
+{
+  String body = server.arg("plain");
+  if (body.length() == 0)
+  {
+    return false;
+  }
+
+  String key = String(name) + "=";
+  int start = body.indexOf(key);
+  while (start >= 0)
+  {
+    if (start == 0 || body.charAt(start - 1) == '&')
+    {
+      int valueStart = start + key.length();
+      int valueEnd = body.indexOf('&', valueStart);
+      if (valueEnd < 0)
+      {
+        valueEnd = body.length();
+      }
+      value = body.substring(valueStart, valueEnd);
+      return true;
+    }
+    start = body.indexOf(key, start + 1);
+  }
+  return false;
+}
+
+static uint16_t readFormUInt(const char *name, uint16_t current, uint16_t minValue, uint16_t maxValue)
+{
+  String raw;
+  if (server.hasArg(name))
+  {
+    raw = server.arg(name);
+  }
+  else if (!readRawFormArg(name, raw))
+  {
+    return current;
+  }
+
+  long value = raw.toInt();
+  if (value < minValue)
+  {
+    return minValue;
+  }
+  if (value > maxValue)
+  {
+    return maxValue;
+  }
+  return (uint16_t)value;
+}
+
+static void loadModbusConfig()
+{
+  preferences.begin("modbus", true);
+  modbus_enabled = preferences.getBool("enabled", true);
+  modbus_unit_id = preferences.getUChar("unit", 1);
+  modbus_port = preferences.getUShort("port", DEFAULT_MODBUS_PORT);
+  modbus_max_clients = preferences.getUChar("clients", 4);
+  modbus_timeout_ms = preferences.getUShort("timeout", 5000);
+  preferences.end();
+
+  modbus_unit_id = constrain(modbus_unit_id, (uint8_t)1, (uint8_t)247);
+  modbus_port = constrain(modbus_port, (uint16_t)1, (uint16_t)65535);
+  modbus_max_clients = constrain(modbus_max_clients, (uint8_t)1, (uint8_t)8);
+  modbus_timeout_ms = constrain(modbus_timeout_ms, (uint16_t)500, (uint16_t)30000);
+}
+
+static void saveModbusConfig()
+{
+  preferences.begin("modbus", false);
+  preferences.putBool("enabled", modbus_enabled);
+  preferences.putUChar("unit", modbus_unit_id);
+  preferences.putUShort("port", modbus_port);
+  preferences.putUChar("clients", modbus_max_clients);
+  preferences.putUShort("timeout", modbus_timeout_ms);
+  preferences.end();
+}
+
+static void sendModbusStatusJson()
+{
+  uint16_t snap[HOLDING_REG_SIZE] = {0};
+  if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    memcpy(snap, (const void *)holding_reg, sizeof(snap));
+    xSemaphoreGive(xRegMutex);
+  }
+
+  String json;
+  json.reserve(520);
+  json += "{\"ethernetIp\":\"";
+  json += Ethernet.localIP().toString();
+  json += "\",\"wifiIp\":\"";
+  json += WiFi.localIP().toString();
+  json += "\",\"modbusRunning\":";
+  json += (modbus_running ? "true" : "false");
+  json += ",\"config\":{\"enabled\":";
+  json += (modbus_enabled ? "true" : "false");
+  json += ",\"unitId\":";
+  json += String((uint32_t)modbus_unit_id);
+  json += ",\"port\":";
+  json += String((uint32_t)modbus_port);
+  json += ",\"maxClients\":";
+  json += String((uint32_t)modbus_max_clients);
+  json += ",\"timeoutMs\":";
+  json += String((uint32_t)modbus_timeout_ms);
+  json += "},\"registers\":[";
+  for (uint8_t i = 0; i < HOLDING_REG_SIZE; i++)
+  {
+    if (i > 0)
+    {
+      json += ",";
+    }
+    json += String((uint32_t)snap[i]);
+  }
+  json += "]}";
+
+  server.send(200, "application/json", json);
+}
+
+static void handleModbusConfig()
+{
+  modbus_enabled = readFormUInt("enabled", modbus_enabled ? 1 : 0, 0, 1) == 1;
+  modbus_unit_id = (uint8_t)readFormUInt("unitId", modbus_unit_id, 1, 247);
+  modbus_port = readFormUInt("port", modbus_port, 1, 65535);
+  modbus_max_clients = (uint8_t)readFormUInt("maxClients", modbus_max_clients, 1, 8);
+  modbus_timeout_ms = readFormUInt("timeout", modbus_timeout_ms, 500, 30000);
+  saveModbusConfig();
+
+  Serial.printf("[MODBUS] Web config: enabled=%u unit=%u port=%u clients=%u timeout=%u ms\n",
+                modbus_enabled ? 1 : 0,
+                (unsigned int)modbus_unit_id,
+                (unsigned int)modbus_port,
+                (unsigned int)modbus_max_clients,
+                (unsigned int)modbus_timeout_ms);
+
+  if (modbus_enabled)
+  {
+    restartModbusServer();
+  }
+  else
+  {
+    stopModbusServer();
+  }
+
+  sendModbusStatusJson();
+}
+
+// ─────────────────────────────────────────────────────────────
+//  MODBUS HANDLER – FC03 Read Holding Registers
+//
+//  Invoked by the eModbus internal task (its own thread).
+//  Must be re-entrant; accesses holding_reg[] under xRegMutex.
+// ─────────────────────────────────────────────────────────────
+ModbusMessage FC03_ReadHoldingRegisters(ModbusMessage request)
+{
+  ModbusMessage response;
+  uint16_t addr = 0;
+  uint16_t words = 0;
+
+  request.get(2, addr);  // PDU bytes 2-3: starting address
+  request.get(4, words); // PDU bytes 4-5: quantity of registers
+
+  if (request.getServerID() != modbus_unit_id)
+  {
+    response.setError(request.getServerID(),
+                      request.getFunctionCode(),
+                      ILLEGAL_FUNCTION);
+    return response;
+  }
+
+  if (words == 0 || (addr + words) > HOLDING_REG_SIZE)
+  {
+    response.setError(request.getServerID(),
+                      request.getFunctionCode(),
+                      ILLEGAL_DATA_ADDRESS);
+    return response;
+  }
+
+  // Response header: [serverID | FC | byteCount]
+  response.add(request.getServerID(),
+               request.getFunctionCode(),
+               (uint8_t)(words * 2));
+
+  if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(50)) == pdTRUE)
+  {
+    for (uint16_t i = 0; i < words; i++)
+    {
+      response.add(holding_reg[addr + i]);
+    }
+    xSemaphoreGive(xRegMutex);
+  }
+  else
+  {
+    response.setError(request.getServerID(),
+                      request.getFunctionCode(),
+                      SERVER_DEVICE_BUSY);
+  }
+  return response;
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 1 – SENSOR READER  (Core 1, Priority 3)
+//
+//  MAX6675  → bit-bang SW-SPI, xSpiMaxMutex
+//  MPU6050  → I2C (Wire), no SPI mutex needed
+//  Output   → holding_reg[], xRegMutex
+//  Period   → 500 ms
+// ═════════════════════════════════════════════════════════════
+void task_sensor(void *pvParam)
+{
+  Serial.println("[SENSOR] Task started.");
+
+  // MPU6050 via I2C
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  bool mpu_ok = mpu.begin();
+  if (!mpu_ok)
+  {
+    Serial.println("[SENSOR] MPU6050 NOT found! Check SDA/SCL wiring.");
+  }
+  else
+  {
+    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+    Serial.println("[SENSOR] MPU6050 OK.");
+  }
+  Serial.println("[SENSOR] MAX6675 ready (SW-SPI GPIO 39/41/16).");
+
+  TickType_t xLastWake = xTaskGetTickCount();
+
+  for (;;)
+  {
+    float temp = 0.0f;
+    float ax = 0.0f, ay = 0.0f, az = 0.0f;
+    uint16_t err = ERR_NONE;
+    uint16_t stat = 0;
+    bool max_ok = false;
+
+    // Read MAX6675 under its own mutex
+    xSemaphoreTake(xSpiMaxMutex, portMAX_DELAY);
+    temp = thermocouple.readCelsius();
+    xSemaphoreGive(xSpiMaxMutex);
+
+    if (isnan(temp) || temp <= 0.0f)
+    {
+      err |= ERR_MAX6675_FAIL;
+      temp = 0.0f;
+      Serial.println("[SENSOR] MAX6675 error (open thermocouple?).");
+    }
+    else
+    {
+      max_ok = true;
+    }
+
+    // Read MPU6050 (I2C – independent of all SPI buses)
+    if (mpu_ok)
+    {
+      sensors_event_t a, g, t_evt;
+      mpu.getEvent(&a, &g, &t_evt);
+      ax = a.acceleration.x;
+      ay = a.acceleration.y;
+      az = a.acceleration.z;
+    }
+    else
+    {
+      err |= ERR_MPU6050_FAIL;
+    }
+
+    if (max_ok && mpu_ok)
+    {
+      stat |= STATUS_SENSOR_OK;
+    }
+
+    // Write results to holding registers
+    // Negative vibration: cast float→int16→uint16 preserves sign bits
+    // for correct Modbus signed-integer handling by the client.
+    if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+    {
+      holding_reg[REG_TEMPERATURE] = (uint16_t)(int16_t)(temp * 10.0f);
+      holding_reg[REG_VIB_X] = (uint16_t)(int16_t)(ax * 10.0f);
+      holding_reg[REG_VIB_Y] = (uint16_t)(int16_t)(ay * 10.0f);
+      holding_reg[REG_VIB_Z] = (uint16_t)(int16_t)(az * 10.0f);
+      holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_SENSOR_OK;
+      holding_reg[REG_ERROR_CODE] &= ~(ERR_MAX6675_FAIL | ERR_MPU6050_FAIL);
+      holding_reg[REG_STATUS_SYSTEM] |= stat;
+      holding_reg[REG_ERROR_CODE] |= err;
+      xSemaphoreGive(xRegMutex);
+    }
+
+    Serial.printf("[SENSOR] T=%.1f°C  Ax=%.2f  Ay=%.2f  Az=%.2f m/s²\n",
+                  temp, ax, ay, az);
+
+    vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(500));
+  }
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 2 – MODBUS SERVER  (Core 0, Priority 3)
+//
+//  Waits for Ethernet link, registers FC03 worker, calls start().
+//  eModbus spawns its own internal FreeRTOS task – no poll loop.
+//  This task suspends itself once the server is running.
+// ═════════════════════════════════════════════════════════════
+void task_modbus(void *pvParam)
+{
+  Serial.println("[MODBUS] Waiting for Ethernet...");
+
+  while (holding_reg[REG_CONN_FLAG] == 0)
+  {
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+
+  if (startModbusServer())
+  {
+    Serial.printf("[MODBUS] Server on %s:%u\n",
+                  Ethernet.localIP().toString().c_str(), modbus_port);
+  }
+  else
+  {
+    Serial.println("[MODBUS] ERROR: start() failed!");
+  }
+
+  // eModbus owns all further TCP processing in its background task.
+  vTaskSuspend(nullptr);
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 3 – CSV LOGGER  (Core 1, Priority 2)
+//
+//  SD card on spi_sd (SPI3 / HSPI), protected by xSpiSdMutex.
+//  Appends one row per second.
+// ═════════════════════════════════════════════════════════════
+void task_logger(void *pvParam)
+{
+  Serial.println("[LOGGER] Task started.");
+
+  // Init SD on dedicated SPI3 bus
+  bool sd_ok = false;
+  xSemaphoreTake(xSpiSdMutex, portMAX_DELAY);
+  sd_ok = SD.begin(PIN_CS_SD, spi_sd);
+  xSemaphoreGive(xSpiSdMutex);
+
+  if (!sd_ok)
+  {
+    Serial.println("[LOGGER] SD init FAILED. Check SPI3 wiring.");
+    if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+    {
+      holding_reg[REG_ERROR_CODE] |= ERR_SD_FAIL;
+      xSemaphoreGive(xRegMutex);
+    }
+    for (;;)
+      vTaskDelay(pdMS_TO_TICKS(5000));
+  }
+
+  Serial.println("[LOGGER] SD card OK.");
+  if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    holding_reg[REG_STATUS_SYSTEM] |= STATUS_SD_OK;
+    xSemaphoreGive(xRegMutex);
+  }
+
+  // Create file with header if it does not exist
+  xSemaphoreTake(xSpiSdMutex, portMAX_DELAY);
+  if (!SD.exists(LOG_FILE))
+  {
+    File f = SD.open(LOG_FILE, FILE_WRITE);
+    if (f)
+    {
+      f.print(CSV_HEADER);
+      f.close();
+      Serial.println("[LOGGER] Created /SensorLog.csv");
+    }
+  }
+  xSemaphoreGive(xSpiSdMutex);
+
+  TickType_t xLastWake = xTaskGetTickCount();
+
+  for (;;)
+  {
+    // Snapshot registers
+    uint16_t snap[HOLDING_REG_SIZE] = {0};
+    if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+    {
+      memcpy(snap, (const void *)holding_reg, sizeof(snap));
+      xSemaphoreGive(xRegMutex);
+    }
+
+    // Decode sign-extended values
+    float temp = (int16_t)snap[REG_TEMPERATURE] / 10.0f;
+    float vib_x = (int16_t)snap[REG_VIB_X] / 10.0f;
+    float vib_y = (int16_t)snap[REG_VIB_Y] / 10.0f;
+    float vib_z = (int16_t)snap[REG_VIB_Z] / 10.0f;
+
+    char ts[32];
+    get_timestamp(ts, sizeof(ts));
+    char row[128];
+    snprintf(row, sizeof(row), "%s,%.1f,%.1f,%.1f,%.1f,%u,%u\n",
+             ts, temp, vib_x, vib_y, vib_z,
+             snap[REG_STATUS_SYSTEM], snap[REG_ERROR_CODE]);
+
+    // Append to SD
+    xSemaphoreTake(xSpiSdMutex, portMAX_DELAY);
+    File f = SD.open(LOG_FILE, FILE_APPEND);
+    if (f)
+    {
+      f.print(row);
+      f.close();
+      Serial.printf("[LOGGER] %s", row);
+    }
+    else
+    {
+      Serial.println("[LOGGER] Cannot open file for append.");
+    }
+    xSemaphoreGive(xSpiSdMutex);
+
+    vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(1000));
+  }
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 4 – ETHERNET MONITOR  (Core 0, Priority 4)
+//
+//  W5500 on spi_eth (SPI2 / FSPI), protected by xSpiEthMutex.
+//  Static IP 192.168.1.50.  Auto-reconnects on link-down.
+//  Sets REG_CONN_FLAG=1 to signal task_modbus to start.
+// ═════════════════════════════════════════════════════════════
+void task_ethernet(void *pvParam)
+{
+  Serial.println("[ETH] Task started.");
+
+  // Hardware reset W5500
+  pinMode(PIN_RST_W5500, OUTPUT);
+  digitalWrite(PIN_RST_W5500, LOW);
+  vTaskDelay(pdMS_TO_TICKS(200));
+  digitalWrite(PIN_RST_W5500, HIGH);
+  vTaskDelay(pdMS_TO_TICKS(500));
+
+  // Bring up SPI2 bus and point Ethernet library at W5500 CS
+  spi_eth.begin(PIN_SCK_W5500, PIN_MISO_W5500, PIN_MOSI_W5500, PIN_CS_W5500);
+  Ethernet.init(PIN_CS_W5500);
+
+  // Reconnect lambda (reusable for initial connect + auto-reconnect)
+  auto eth_connect = [&]() -> bool
+  {
+    xSemaphoreTake(xSpiEthMutex, portMAX_DELAY);
+    Ethernet.begin(const_cast<byte *>(MAC_ADDR),
+                   STATIC_IP, DNS_SERVER, GATEWAY, SUBNET);
+    xSemaphoreGive(xSpiEthMutex);
+
+    vTaskDelay(pdMS_TO_TICKS(1000)); // PHY link-up time
+
+    if (Ethernet.hardwareStatus() == EthernetNoHardware)
+    {
+      Serial.println("[ETH] W5500 not detected! Check SPI2 pins.");
+      return false;
+    }
+    if (Ethernet.linkStatus() == LinkOFF)
+    {
+      Serial.println("[ETH] No cable / link DOWN.");
+      return false;
+    }
+    Serial.printf("[ETH] Link UP  IP: %s\n",
+                  Ethernet.localIP().toString().c_str());
+    return true;
+  };
+
+  // Initial connection – retry forever
+  while (!eth_connect())
+  {
+    Serial.println("[ETH] Retry in 5 s...");
+    vTaskDelay(pdMS_TO_TICKS(5000));
+  }
+
+  if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    holding_reg[REG_STATUS_SYSTEM] |= STATUS_ETH_OK;
+    holding_reg[REG_CONN_FLAG] = 1;
+    xSemaphoreGive(xRegMutex);
+  }
+
+  TickType_t xLastWake = xTaskGetTickCount();
+
+  for (;;)
+  {
+    xSemaphoreTake(xSpiEthMutex, portMAX_DELAY);
+    Ethernet.maintain();
+    EthernetLinkStatus link = Ethernet.linkStatus();
+    xSemaphoreGive(xSpiEthMutex);
+
+    if (link == LinkOFF)
+    {
+      Serial.println("[ETH] Link DOWN – reconnecting...");
+
+      if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+      {
+        holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_ETH_OK;
+        holding_reg[REG_CONN_FLAG] = 0;
+        holding_reg[REG_ERROR_CODE] |= ERR_ETH_FAIL;
+        xSemaphoreGive(xRegMutex);
+      }
+
+      stopModbusServer(); // gracefully close existing connections
+
+      while (!eth_connect())
+      {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+      }
+
+      if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+      {
+        holding_reg[REG_STATUS_SYSTEM] |= STATUS_ETH_OK;
+        holding_reg[REG_CONN_FLAG] = 1;
+        holding_reg[REG_ERROR_CODE] &= ~ERR_ETH_FAIL;
+        xSemaphoreGive(xRegMutex);
+      }
+
+      if (startModbusServer())
+      {
+        Serial.println("[ETH] Modbus server restarted.");
+      }
+    }
+
+    vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(3000));
+  }
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 5 – WIFI OTA SERVER  (Core 0, Priority 1)
+//
+//  ElegantOTA runs on WiFi at http://<wifi-ip>/update.
+//  Modbus TCP remains on W5500 Ethernet at STATIC_IP:configured port.
+// ═════════════════════════════════════════════════════════════
+void task_ota(void *pvParam)
+{
+  Serial.println("[OTA] Task started.");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  Serial.printf("[OTA] Connecting to WiFi SSID: %s", ssid);
+  while (WiFi.status() != WL_CONNECTED)
+  {
+    Serial.print(".");
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+  Serial.println();
+  Serial.printf("[OTA] WiFi connected. IP: %s\n",
+                WiFi.localIP().toString().c_str());
+
+  server.on("/", HTTP_GET, []()
+            { server.send_P(200, "text/html", INDEX_HTML); });
+  server.on("/api/modbus", HTTP_GET, sendModbusStatusJson);
+  server.on("/api/modbus/config", HTTP_POST, handleModbusConfig);
+
+  ElegantOTA.begin(&server, OTA_USER, OTA_PASS);
+  ElegantOTA.onStart([]()
+                     { Serial.println("[OTA] Update started."); });
+  ElegantOTA.onProgress([](size_t current, size_t final)
+                        {
+                          if (final > 0)
+                          {
+                            Serial.printf("[OTA] Progress: %u%%\n",
+                                          (unsigned int)((current * 100U) / final));
+                          } });
+  ElegantOTA.onEnd([](bool success)
+                   { Serial.printf("[OTA] Update %s.\n",
+                                   success ? "finished" : "failed"); });
+
+  server.begin();
+  Serial.printf("[OTA] Ready: http://%s/update  user=%s\n",
+                WiFi.localIP().toString().c_str(), OTA_USER);
+
+  for (;;)
+  {
+    server.handleClient();
+    ElegantOTA.loop();
+
+    if (WiFi.status() != WL_CONNECTED)
+    {
+      Serial.println("[OTA] WiFi disconnected, reconnecting...");
+      WiFi.reconnect();
+      vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  SETUP
+// ─────────────────────────────────────────────────────────────
+void setup()
+{
+  Serial.begin(115200);
+  while (!Serial)
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+  Serial.println("\n============================================");
+  Serial.println("  Industrial IoT – ESP32-S3  |  Multi-SPI  ");
+  Serial.println("============================================");
+  Serial.println("  Bus         Device   SCK  MOSI MISO  CS  ");
+  Serial.println("  SPI2(FSPI)  W5500     12   11   13   17  ");
+  Serial.println("  SPI3(HSPI)  SD card   14   15    2   10  ");
+  Serial.println("  SW-SPI      MAX6675   39   --   41   16  ");
+  Serial.println("  I2C         MPU6050   SCL=5 SDA=4        ");
+  Serial.println("============================================\n");
+
+  loadModbusConfig();
+  Serial.printf("[MODBUS] Config: enabled=%u unit=%u port=%u clients=%u timeout=%u ms\n",
+                modbus_enabled ? 1 : 0,
+                (unsigned int)modbus_unit_id,
+                (unsigned int)modbus_port,
+                (unsigned int)modbus_max_clients,
+                (unsigned int)modbus_timeout_ms);
+
+  // De-assert all CS lines BEFORE any SPI clock activity
+  pinMode(PIN_CS_W5500, OUTPUT);
+  digitalWrite(PIN_CS_W5500, HIGH);
+  pinMode(PIN_CS_SD, OUTPUT);
+  digitalWrite(PIN_CS_SD, HIGH);
+  pinMode(PIN_CS_MAX6675, OUTPUT);
+  digitalWrite(PIN_CS_MAX6675, HIGH);
+
+  // Initialise SD SPI bus here so it is ready before task_logger runs.
+  // W5500 SPI bus is initialised inside task_ethernet (needs reset first).
+  spi_sd.begin(PIN_SCK_SD, PIN_MISO_SD, PIN_MOSI_SD, PIN_CS_SD);
+
+  // Create all FreeRTOS primitives
+  xRegMutex = xSemaphoreCreateMutex();
+  xSpiEthMutex = xSemaphoreCreateMutex();
+  xSpiSdMutex = xSemaphoreCreateMutex();
+  xSpiMaxMutex = xSemaphoreCreateMutex();
+  xModbusMutex = xSemaphoreCreateMutex();
+
+  configASSERT(xRegMutex != nullptr);
+  configASSERT(xSpiEthMutex != nullptr);
+  configASSERT(xSpiSdMutex != nullptr);
+  configASSERT(xSpiMaxMutex != nullptr);
+  configASSERT(xModbusMutex != nullptr);
+
+  memset((void *)holding_reg, 0, sizeof(holding_reg));
+
+  // ─────────────────────────────────────────────────────────
+  //  Task creation
+  //  Core 0 → network tasks (Ethernet, Modbus)
+  //  Core 1 → sensor/storage tasks (Sensor, Logger)
+  // ─────────────────────────────────────────────────────────
+  xTaskCreatePinnedToCore(task_ethernet, "eth", 8192, nullptr, 4, &hTaskEthernet, 0);
+  xTaskCreatePinnedToCore(task_modbus, "modbus", 8192, nullptr, 3, &hTaskModbus, 0);
+  xTaskCreatePinnedToCore(task_sensor, "sensor", 8192, nullptr, 3, &hTaskSensor, 1);
+  xTaskCreatePinnedToCore(task_logger, "logger", 8192, nullptr, 2, &hTaskLogger, 1);
+  xTaskCreatePinnedToCore(task_ota, "ota", 8192, nullptr, 1, &hTaskOTA, 0);
+
+  Serial.println("[SETUP] All tasks created.");
+}
+
+// ─────────────────────────────────────────────────────────────
+//  LOOP – idle; all work is done inside FreeRTOS tasks
+// ─────────────────────────────────────────────────────────────
+void loop()
+{
+  vTaskDelay(portMAX_DELAY);
+}

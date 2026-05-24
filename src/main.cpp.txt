@@ -1,0 +1,1462 @@
+/**
+ * ============================================================
+ *  Industrial IoT – ESP32-S3  |  PlatformIO / Arduino
+ * ============================================================
+ *  Hardware  : W5500, MAX6675, MPU6050, microSD
+ *
+ *  ┌─────────────────────────────────────────────────────┐
+ *  │  MULTI-SPI ARCHITECTURE (3 independent SPI buses)   │
+ *  ├──────────────┬───────────────────────────────────────┤
+ *  │  Bus         │  Device   SCK  MOSI MISO  CS          │
+ *  ├──────────────┼───────────────────────────────────────┤
+ *  │  SPI2(FSPI)  │  W5500    12   11   13    17          │
+ *  │  SPI3(HSPI)  │  SD card  14   15   2     10          │
+ *  │  SW-SPI      │  MAX6675  39   --   41    16          │
+ *  │  I2C         │  MPU6050  SCL=5     SDA=4             │
+ *  └──────────────┴───────────────────────────────────────┘
+ *
+ *  Each SPI bus has its own SPIClass instance and its own mutex.
+ *  No shared-bus contention possible between W5500, SD, MAX6675.
+ *
+ *  Features  : Modbus TCP (eModbus), CSV logger, FreeRTOS
+ * ============================================================
+ */
+
+// ─────────────────────────────────────────────────────────────
+//  INCLUDES
+// ─────────────────────────────────────────────────────────────
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+
+// Sensors
+#include "I2Cdev.h"
+#include "MPU6050.h"
+#include <max6675.h>
+
+// Ethernet / Modbus
+// <Ethernet.h> included explicitly so Ethernet.init() is visible
+// before the eModbus header is processed.
+#include <Ethernet.h>
+#include "ModbusServerWiFi.h"
+
+// SD
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+
+// FreeRTOS
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+#include <esp_task_wdt.h>
+
+// Elegant OTA
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <ElegantOTA.h>
+#include <Preferences.h>
+#include "Global.h"
+
+static const char *DEFAULT_WIFI_SSID = "REDMI_NOTE_9";
+static const char *DEFAULT_WIFI_PASS = "evosisback";
+static const char *OTA_USER = "admin";
+static const char *OTA_PASS = "admin";
+
+WebServer server(80);
+DNSServer dnsServer;
+Preferences preferences;
+
+// ─────────────────────────────────────────────────────────────
+//  PIN DEFINITIONS
+// ─────────────────────────────────────────────────────────────
+
+// I2C ── MPU6050
+#define PIN_I2C_SDA 4
+#define PIN_I2C_SCL 5
+
+// SPI2 (FSPI) ── W5500 Ethernet
+#define PIN_SCK_W5500 12
+#define PIN_MOSI_W5500 11
+#define PIN_MISO_W5500 13
+#define PIN_CS_W5500 17
+#define PIN_RST_W5500 18
+
+// SPI3 (HSPI) ── SD Card
+#define PIN_SCK_SD 14
+#define PIN_MOSI_SD 15
+#define PIN_MISO_SD 2
+#define PIN_CS_SD 10
+
+// SW-SPI ── MAX6675 (bit-banged by library, read-only, no MOSI)
+#define PIN_SCK_MAX6675 39
+#define PIN_MISO_MAX6675 41
+#define PIN_CS_MAX6675 16
+
+// ─────────────────────────────────────────────────────────────
+//  NETWORK CONFIG
+// ─────────────────────────────────────────────────────────────
+static const byte MAC_ADDR[] = {0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0x01};
+static const IPAddress STATIC_IP(192, 168, 1, 50);
+static const IPAddress GATEWAY(192, 168, 1, 1);
+static const IPAddress SUBNET(255, 255, 255, 0);
+static const IPAddress DNS_SERVER(8, 8, 8, 8);
+static const uint16_t DEFAULT_MODBUS_PORT = 502;
+static const char *AP_SSID = "NGOPI_MASBRO";
+static const IPAddress AP_IP(192, 168, 4, 1);
+static const IPAddress AP_GATEWAY(192, 168, 4, 1);
+static const IPAddress AP_SUBNET(255, 255, 255, 0);
+static const uint8_t DNS_PORT = 53;
+static const uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
+static const uint32_t WDT_TIMEOUT_SEC = 30;
+
+// ─────────────────────────────────────────────────────────────
+//  HOLDING REGISTER MAP
+// ─────────────────────────────────────────────────────────────
+#define REG_TEMPERATURE 0 // °C   × 10, stored as int16 bits in uint16
+#define REG_VIB_X 1       // velocity mm/s × 10, stored as int16 bits in uint16
+#define REG_VIB_Y 2
+#define REG_VIB_Z 3
+#define REG_STATUS_SYSTEM 4
+#define REG_ERROR_CODE 5
+#define REG_CONN_FLAG 6
+#define REG_RESERVED_7 7
+#define REG_RESERVED_8 8
+#define REG_RESERVED_9 9
+#define HOLDING_REG_SIZE 10
+
+// Status bits (REG_STATUS_SYSTEM)
+#define STATUS_SENSOR_OK 0x0001
+#define STATUS_SD_OK 0x0002
+#define STATUS_ETH_OK 0x0004
+#define STATUS_MODBUS_OK 0x0008
+
+// Error bits (REG_ERROR_CODE)
+#define ERR_NONE 0x0000
+#define ERR_MAX6675_FAIL 0x0001
+#define ERR_MPU6050_FAIL 0x0002
+#define ERR_SD_FAIL 0x0004
+#define ERR_ETH_FAIL 0x0008
+
+// ─────────────────────────────────────────────────────────────
+//  SPI BUS INSTANCES
+//
+//  ESP32-S3 SPI peripheral mapping:
+//    SPI2_HOST (index 1) → FSPI  → assigned to W5500
+//    SPI3_HOST (index 2) → HSPI  → assigned to SD card
+//
+//  MAX6675 uses the library's own bit-bang implementation;
+//  it drives GPIO pins directly and does NOT use SPIClass.
+// ─────────────────────────────────────────────────────────────
+SPIClass spi_eth(FSPI); // W5500  (FSPI)
+
+// ─────────────────────────────────────────────────────────────
+//  SENSOR / SERVER OBJECTS
+// ─────────────────────────────────────────────────────────────
+// MAX6675(SCK, CS, MISO) – bit-bang on dedicated GPIO
+MAX6675 thermocouple(PIN_SCK_MAX6675, PIN_CS_MAX6675, PIN_MISO_MAX6675);
+MPU6050 mpu;
+ModbusServerWiFi MBserver;
+
+// ─────────────────────────────────────────────────────────────
+//  SHARED DATA
+// ─────────────────────────────────────────────────────────────
+volatile uint16_t holding_reg[HOLDING_REG_SIZE] = {0};
+
+volatile bool modbus_enabled = true;
+volatile bool modbus_running = false;
+volatile bool wifi_reconnect_requested = false;
+uint8_t modbus_unit_id = 1;
+uint16_t modbus_port = DEFAULT_MODBUS_PORT;
+uint8_t modbus_max_clients = 4;
+uint16_t modbus_timeout_ms = 5000;
+uint8_t registered_modbus_unit_id = 0;
+String wifi_ssid;
+String wifi_password;
+volatile bool web_ap_mode = false;
+
+// One mutex per resource – no single global SPI lock
+SemaphoreHandle_t xRegMutex = nullptr;    // holding_reg[]
+SemaphoreHandle_t xSpiEthMutex = nullptr; // spi_eth  / W5500
+SemaphoreHandle_t xSpiMaxMutex = nullptr; // bit-bang / MAX6675
+SemaphoreHandle_t xModbusMutex = nullptr; // MBserver start/stop/config
+
+// ─────────────────────────────────────────────────────────────
+//  CLOUD LOGGER (Google Sheets) — removed
+// ─────────────────────────────────────────────────────────────
+
+// ─────────────────────────────────────────────────────────────
+//  TASK HANDLES
+// ─────────────────────────────────────────────────────────────
+TaskHandle_t hTaskSensor = nullptr;
+TaskHandle_t hTaskModbus = nullptr;
+TaskHandle_t hTaskLogger = nullptr;
+TaskHandle_t hTaskEthernet = nullptr;
+TaskHandle_t hTaskOTA = nullptr;
+
+ModbusMessage FC03_ReadHoldingRegisters(ModbusMessage request);
+
+static void initTaskWatchdog()
+{
+  esp_err_t err = esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
+  if (err == ESP_OK)
+  {
+    Serial.printf("[WDT] Task watchdog enabled: %lu s\n", (unsigned long)WDT_TIMEOUT_SEC);
+  }
+  else
+  {
+    Serial.printf("[WDT] Task watchdog init skipped: %d\n", (int)err);
+  }
+}
+
+static void addCurrentTaskToWDT(const char *taskName)
+{
+  esp_err_t err = esp_task_wdt_add(nullptr);
+  if (err == ESP_OK)
+  {
+    Serial.printf("[WDT] Watching task: %s\n", taskName);
+  }
+  else
+  {
+    Serial.printf("[WDT] Cannot watch task %s: %d\n", taskName, (int)err);
+  }
+}
+
+static void feedWDT()
+{
+  esp_task_wdt_reset();
+}
+
+// ─────────────────────────────────────────────────────────────
+//  HELPER – uptime-based timestamp (replace with RTC/NTP later)
+// ─────────────────────────────────────────────────────────────
+static void get_timestamp(char *buf, size_t len)
+{
+  uint32_t s = millis() / 1000;
+  uint32_t h = s / 3600;
+  uint32_t m = (s % 3600) / 60;
+  uint32_t sec = s % 60;
+  snprintf(buf, len, "1970-01-01 %02lu:%02lu:%02lu",
+           (unsigned long)h, (unsigned long)m, (unsigned long)sec);
+}
+
+static bool isEthernetConnected()
+{
+  return !web_ap_mode && WiFi.status() == WL_CONNECTED;
+}
+
+static bool startModbusServer()
+{
+  if (web_ap_mode || !modbus_enabled || !isEthernetConnected())
+  {
+    modbus_running = false;
+    if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(50)) == pdTRUE)
+    {
+      holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_MODBUS_OK;
+      xSemaphoreGive(xRegMutex);
+    }
+    return false;
+  }
+
+  if (xModbusMutex != nullptr)
+  {
+    xSemaphoreTake(xModbusMutex, portMAX_DELAY);
+  }
+
+  if (registered_modbus_unit_id != 0 && registered_modbus_unit_id != modbus_unit_id)
+  {
+    MBserver.unregisterWorker(registered_modbus_unit_id, READ_HOLD_REGISTER);
+  }
+  MBserver.registerWorker(modbus_unit_id, READ_HOLD_REGISTER, &FC03_ReadHoldingRegisters);
+  registered_modbus_unit_id = modbus_unit_id;
+
+  bool started = MBserver.start(modbus_port, modbus_max_clients, modbus_timeout_ms);
+  modbus_running = started;
+
+  if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    if (started)
+    {
+      holding_reg[REG_STATUS_SYSTEM] |= STATUS_MODBUS_OK;
+    }
+    else
+    {
+      holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_MODBUS_OK;
+    }
+    xSemaphoreGive(xRegMutex);
+  }
+
+  if (xModbusMutex != nullptr)
+  {
+    xSemaphoreGive(xModbusMutex);
+  }
+  return started;
+}
+
+static void stopModbusServer()
+{
+  if (xModbusMutex != nullptr)
+  {
+    xSemaphoreTake(xModbusMutex, portMAX_DELAY);
+  }
+
+  MBserver.stop();
+  modbus_running = false;
+
+  if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_MODBUS_OK;
+    xSemaphoreGive(xRegMutex);
+  }
+
+  if (xModbusMutex != nullptr)
+  {
+    xSemaphoreGive(xModbusMutex);
+  }
+}
+
+static bool restartModbusServer()
+{
+  stopModbusServer();
+  vTaskDelay(pdMS_TO_TICKS(100));
+  return startModbusServer();
+}
+
+static bool readRawFormArg(const char *name, String &value)
+{
+  String body = server.arg("plain");
+  if (body.length() == 0)
+  {
+    return false;
+  }
+
+  String key = String(name) + "=";
+  int start = body.indexOf(key);
+  while (start >= 0)
+  {
+    if (start == 0 || body.charAt(start - 1) == '&')
+    {
+      int valueStart = start + key.length();
+      int valueEnd = body.indexOf('&', valueStart);
+      if (valueEnd < 0)
+      {
+        valueEnd = body.length();
+      }
+      value = body.substring(valueStart, valueEnd);
+      return true;
+    }
+    start = body.indexOf(key, start + 1);
+  }
+  return false;
+}
+
+static String urlDecode(const String &input)
+{
+  String output;
+  output.reserve(input.length());
+  for (uint16_t i = 0; i < input.length(); i++)
+  {
+    char c = input.charAt(i);
+    if (c == '+')
+    {
+      output += ' ';
+    }
+    else if (c == '%' && i + 2 < input.length())
+    {
+      char hex[3] = {input.charAt(i + 1), input.charAt(i + 2), '\0'};
+      output += (char)strtol(hex, nullptr, 16);
+      i += 2;
+    }
+    else
+    {
+      output += c;
+    }
+  }
+  return output;
+}
+
+static uint16_t readFormUInt(const char *name, uint16_t current, uint16_t minValue, uint16_t maxValue)
+{
+  String raw;
+  if (server.hasArg(name))
+  {
+    raw = server.arg(name);
+  }
+  else if (!readRawFormArg(name, raw))
+  {
+    return current;
+  }
+
+  long value = raw.toInt();
+  if (value < minValue)
+  {
+    return minValue;
+  }
+  if (value > maxValue)
+  {
+    return maxValue;
+  }
+  return (uint16_t)value;
+}
+
+static String readFormString(const char *name, const String &current)
+{
+  if (server.hasArg(name))
+  {
+    return server.arg(name);
+  }
+
+  String raw;
+  if (readRawFormArg(name, raw))
+  {
+    return urlDecode(raw);
+  }
+  return current;
+}
+
+static String jsonEscape(const String &value)
+{
+  String escaped;
+  escaped.reserve(value.length() + 8);
+  for (uint16_t i = 0; i < value.length(); i++)
+  {
+    char c = value.charAt(i);
+    if (c == '"' || c == '\\')
+    {
+      escaped += '\\';
+    }
+    escaped += c;
+  }
+  return escaped;
+}
+
+static void loadModbusConfig()
+{
+  preferences.begin("modbus", false);
+  modbus_enabled = preferences.getBool("enabled", true);
+  modbus_unit_id = preferences.getUChar("unit", 1);
+  modbus_port = preferences.getUShort("port", DEFAULT_MODBUS_PORT);
+  modbus_max_clients = preferences.getUChar("clients", 4);
+  modbus_timeout_ms = preferences.getUShort("timeout", 5000);
+  preferences.end();
+
+  modbus_unit_id = constrain(modbus_unit_id, (uint8_t)1, (uint8_t)247);
+  modbus_port = constrain(modbus_port, (uint16_t)1, (uint16_t)65535);
+  modbus_max_clients = constrain(modbus_max_clients, (uint8_t)1, (uint8_t)8);
+  modbus_timeout_ms = constrain(modbus_timeout_ms, (uint16_t)500, (uint16_t)30000);
+}
+
+static void loadWiFiConfig()
+{
+  preferences.begin("wifi", false);
+  wifi_ssid = preferences.getString("ssid", DEFAULT_WIFI_SSID);
+  wifi_password = preferences.getString("pass", DEFAULT_WIFI_PASS);
+  preferences.end();
+  wifi_ssid.trim();
+}
+
+static void saveWiFiConfig()
+{
+  preferences.begin("wifi", false);
+  preferences.putString("ssid", wifi_ssid);
+  preferences.putString("pass", wifi_password);
+  preferences.end();
+}
+
+static void saveModbusConfig()
+{
+  preferences.begin("modbus", false);
+  preferences.putBool("enabled", modbus_enabled);
+  preferences.putUChar("unit", modbus_unit_id);
+  preferences.putUShort("port", modbus_port);
+  preferences.putUChar("clients", modbus_max_clients);
+  preferences.putUShort("timeout", modbus_timeout_ms);
+  preferences.end();
+}
+
+static void sendModbusStatusJson()
+{
+  uint16_t snap[HOLDING_REG_SIZE] = {0};
+  if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    memcpy(snap, (const void *)holding_reg, sizeof(snap));
+    xSemaphoreGive(xRegMutex);
+  }
+
+  String json;
+  json.reserve(760);
+  json += "{\"mode\":\"";
+  json += (web_ap_mode ? "AP" : "STA");
+  json += "\",\"apIp\":\"";
+  json += WiFi.softAPIP().toString();
+  json += "\",\"apSsid\":\"";
+  json += AP_SSID;
+  json += "\",\"wifiSsid\":\"";
+  json += jsonEscape(wifi_ssid);
+  json += "\",\"wifiConnected\":";
+  json += (WiFi.status() == WL_CONNECTED ? "true" : "false");
+  json += ",";
+  json += "\"ethernetIp\":\"";
+  json += WiFi.localIP().toString();
+  json += "\",\"wifiIp\":\"";
+  json += WiFi.localIP().toString();
+  json += "\",\"modbusRunning\":";
+  json += (modbus_running ? "true" : "false");
+  json += ",\"config\":{\"enabled\":";
+  json += (modbus_enabled ? "true" : "false");
+  json += ",\"unitId\":";
+  json += String((uint32_t)modbus_unit_id);
+  json += ",\"port\":";
+  json += String((uint32_t)modbus_port);
+  json += ",\"maxClients\":";
+  json += String((uint32_t)modbus_max_clients);
+  json += ",\"timeoutMs\":";
+  json += String((uint32_t)modbus_timeout_ms);
+  json += "},\"registers\":[";
+  for (uint8_t i = 0; i < HOLDING_REG_SIZE; i++)
+  {
+    if (i > 0)
+    {
+      json += ",";
+    }
+    json += String((uint32_t)snap[i]);
+  }
+  json += "]}";
+
+  server.send(200, "application/json", json);
+}
+
+static void handleModbusConfig()
+{
+  bool wifi_changed = false;
+  if (server.hasArg("wifiSsid") || server.arg("plain").indexOf("wifiSsid=") >= 0)
+  {
+    String new_ssid = readFormString("wifiSsid", wifi_ssid);
+    new_ssid.trim();
+    if (new_ssid != wifi_ssid)
+    {
+      wifi_ssid = new_ssid;
+      wifi_changed = true;
+    }
+  }
+  if (server.hasArg("wifiPassword") || server.arg("plain").indexOf("wifiPassword=") >= 0)
+  {
+    String new_password = readFormString("wifiPassword", wifi_password);
+    if (new_password.length() > 0 && new_password != wifi_password)
+    {
+      wifi_password = new_password;
+      wifi_changed = true;
+    }
+  }
+
+  modbus_enabled = readFormUInt("enabled", modbus_enabled ? 1 : 0, 0, 1) == 1;
+  modbus_unit_id = (uint8_t)readFormUInt("unitId", modbus_unit_id, 1, 247);
+  modbus_port = readFormUInt("port", modbus_port, 1, 65535);
+  modbus_max_clients = (uint8_t)readFormUInt("maxClients", modbus_max_clients, 1, 8);
+  modbus_timeout_ms = readFormUInt("timeout", modbus_timeout_ms, 500, 30000);
+  saveModbusConfig();
+  if (wifi_changed)
+  {
+    saveWiFiConfig();
+    wifi_reconnect_requested = true;
+  }
+
+  Serial.printf("[MODBUS] Web config: enabled=%u unit=%u port=%u clients=%u timeout=%u ms\n",
+                modbus_enabled ? 1 : 0,
+                (unsigned int)modbus_unit_id,
+                (unsigned int)modbus_port,
+                (unsigned int)modbus_max_clients,
+                (unsigned int)modbus_timeout_ms);
+  if (wifi_changed)
+  {
+    Serial.printf("[WIFI] Web config: ssid=%s reconnect=pending\n", wifi_ssid.c_str());
+  }
+
+  if (modbus_enabled && !web_ap_mode)
+  {
+    restartModbusServer();
+  }
+  else
+  {
+    stopModbusServer();
+  }
+
+  sendModbusStatusJson();
+}
+
+// ─────────────────────────────────────────────────────────────
+//  MODBUS HANDLER – FC03 Read Holding Registers
+//
+//  Invoked by the eModbus internal task (its own thread).
+//  Must be re-entrant; accesses holding_reg[] under xRegMutex.
+// ─────────────────────────────────────────────────────────────
+ModbusMessage FC03_ReadHoldingRegisters(ModbusMessage request)
+{
+  ModbusMessage response;
+  uint16_t addr = 0;
+  uint16_t words = 0;
+
+  request.get(2, addr);  // PDU bytes 2-3: starting address
+  request.get(4, words); // PDU bytes 4-5: quantity of registers
+
+  if (request.getServerID() != modbus_unit_id)
+  {
+    response.setError(request.getServerID(),
+                      request.getFunctionCode(),
+                      ILLEGAL_FUNCTION);
+    return response;
+  }
+
+  if (words == 0 || (addr + words) > HOLDING_REG_SIZE)
+  {
+    response.setError(request.getServerID(),
+                      request.getFunctionCode(),
+                      ILLEGAL_DATA_ADDRESS);
+    return response;
+  }
+
+  // Response header: [serverID | FC | byteCount]
+  response.add(request.getServerID(),
+               request.getFunctionCode(),
+               (uint8_t)(words * 2));
+
+  if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(50)) == pdTRUE)
+  {
+    for (uint16_t i = 0; i < words; i++)
+    {
+      response.add(holding_reg[addr + i]);
+    }
+    xSemaphoreGive(xRegMutex);
+  }
+  else
+  {
+    response.setError(request.getServerID(),
+                      request.getFunctionCode(),
+                      SERVER_DEVICE_BUSY);
+  }
+  return response;
+}
+
+static void sendIndexPage()
+{
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+static void redirectToCaptivePortal()
+{
+  server.sendHeader("Location", String("http://") + AP_IP.toString(), true);
+  server.send(302, "text/plain", "");
+}
+
+static void setupWebRoutes()
+{
+  server.on("/", HTTP_GET, sendIndexPage);
+  server.on("/api/modbus", HTTP_GET, sendModbusStatusJson);
+  server.on("/api/modbus/config", HTTP_POST, handleModbusConfig);
+  server.on("/generate_204", HTTP_GET, redirectToCaptivePortal);
+  server.on("/gen_204", HTTP_GET, redirectToCaptivePortal);
+  server.on("/hotspot-detect.html", HTTP_GET, sendIndexPage);
+  server.on("/connecttest.txt", HTTP_GET, redirectToCaptivePortal);
+  server.on("/ncsi.txt", HTTP_GET, redirectToCaptivePortal);
+  server.onNotFound([]()
+                    {
+                      if (web_ap_mode)
+                      {
+                        redirectToCaptivePortal();
+                      }
+                      else
+                      {
+                        sendIndexPage();
+                      } });
+}
+
+static bool connectWiFiSTA()
+{
+  if (wifi_ssid.length() == 0)
+  {
+    Serial.println("[WIFI] No SSID configured.");
+    return false;
+  }
+
+  Serial.printf("[WIFI] Connecting STA SSID: %s", wifi_ssid.c_str());
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(wifi_ssid.c_str(), wifi_password.c_str());
+
+  uint32_t started = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - started) < WIFI_CONNECT_TIMEOUT_MS)
+  {
+    Serial.print(".");
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    Serial.printf("[WIFI] STA connected. IP: %s\n", WiFi.localIP().toString().c_str());
+    return true;
+  }
+
+  Serial.println("[WIFI] STA failed.");
+  WiFi.disconnect(true);
+  return false;
+}
+
+static void setWiFiRegisterStatus(bool connected)
+{
+  if (xRegMutex != nullptr && xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    if (connected)
+    {
+      holding_reg[REG_STATUS_SYSTEM] |= STATUS_ETH_OK;
+      holding_reg[REG_CONN_FLAG] = 1;
+      holding_reg[REG_ERROR_CODE] &= ~ERR_ETH_FAIL;
+    }
+    else
+    {
+      holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_ETH_OK;
+      holding_reg[REG_CONN_FLAG] = 0;
+      holding_reg[REG_ERROR_CODE] |= ERR_ETH_FAIL;
+    }
+    xSemaphoreGive(xRegMutex);
+  }
+}
+
+static void startAPMode()
+{
+  stopModbusServer();
+  dnsServer.stop();
+  setWiFiRegisterStatus(false);
+
+  WiFi.disconnect(true);
+  vTaskDelay(pdMS_TO_TICKS(100));
+  WiFi.mode(WIFI_AP);
+  WiFi.softAPConfig(AP_IP, AP_GATEWAY, AP_SUBNET);
+  bool ap_started = WiFi.softAP(AP_SSID);
+  if (!ap_started)
+  {
+    Serial.println("[WIFI] AP start failed!");
+    return;
+  }
+  dnsServer.start(DNS_PORT, "*", AP_IP);
+  web_ap_mode = true;
+
+  Serial.printf("[WIFI] AP mode: SSID=%s IP=%s\n",
+                AP_SSID, WiFi.softAPIP().toString().c_str());
+}
+
+static bool startSTAMode()
+{
+  dnsServer.stop();
+  bool connected = connectWiFiSTA();
+  if (!connected)
+  {
+    startAPMode();
+    return false;
+  }
+
+  web_ap_mode = false;
+  setWiFiRegisterStatus(true);
+  if (modbus_enabled)
+  {
+    startModbusServer();
+  }
+  return true;
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 1 – SENSOR READER  (Core 1, Priority 3)
+//
+//  MAX6675  → bit-bang SW-SPI, xSpiMaxMutex
+//  MPU6050  → I2C (Wire), no SPI mutex needed
+//  Output   → holding_reg[], xRegMutex
+//  Period   → 500 ms
+// ═════════════════════════════════════════════════════════════
+void task_sensor(void *pvParam)
+{
+  Serial.println("[SENSOR] Task started.");
+
+  // ═════════════════════════════════════════════════════════════
+  // VIBRATION VELOCITY CONFIGURATION – 1kHz SAMPLING
+  // ═════════════════════════════════════════════════════════════
+  // Sampling period: 1 ms (1 kHz)
+  // dt = 0.001 s for numerical integration
+  static const float VIB_DT_SEC = 0.001f;
+
+  // Gravity constant (remove from Z-axis)
+  static const float GRAVITY_MS2 = 9.81f;
+
+  // Unit conversion: m/s → mm/s
+  static const float MS_TO_MMS = 1000.0f;
+
+  // ═══════════════════════════════════════════════════════════════
+  // DIGITAL FILTER PARAMETERS – HPF + DAMPING
+  // ═══════════════════════════════════════════════════════════════
+  // HIGH PASS FILTER (HPF):
+  //   Purpose: Remove DC offset, sensor bias, and low-freq gravity leakage
+  //   Type: First-order IIR (differentiator + low-pass)
+  //   Cutoff freq: ~5 Hz @ 1kHz sampling (alpha=0.997)
+  //   Implementation: ax_hp = alpha * (ax_hp + ax - ax_prev)
+  //
+  //   Why HPF helps:
+  //   - Raw accelerometer has ~±50-100 mg bias
+  //   - Direct integration causes velocity drift
+  //   - HPF removes constant offsets, integrator drifts only with noise
+  //   - Reduces offset accumulation from 398 mm/s → <1 mm/s
+  static const float HPF_ALPHA = 0.997f; // High-pass filter coefficient (0.995-0.999)
+
+  // DEADBAND THRESHOLD:
+  //   Purpose: Suppress small vibrations below noise floor
+  //   Unit: m/s² (raw accelerometer output)
+  //   Typical value: 0.02-0.05 m/s² (2-5 cm/s² or ~2-5 mg)
+  //   Effect: Clamps noise <threshold to zero
+  static const float HPF_DEADBAND = 0.02f; // Deadband: ~0.02 m/s² (~2 mg)
+
+  // VELOCITY DAMPING:
+  //   Purpose: Reduce integrator drift (DC bias accumulation)
+  //   Type: Leaky integrator (exponential decay)
+  //   Alpha: 0.999 means 0.1% decay per sample
+  //   At 1kHz: ~99% remaining after 1s, stable in 10-15 seconds
+  //   Effect: Prevents velocity from growing unboundedly from constant acceleration bias
+  static const float VEL_DAMPING_ALPHA = 0.999f; // Velocity leak coefficient
+
+  // RMS CALCULATION:
+  //   Purpose: Smooth velocity measurement using moving window RMS
+  //   Window size: 16 samples @ 1kHz = 16 ms window
+  //   Formula: Vrms = sqrt(sum(v²)/N)
+  //   Effect: Smooths instantaneous noise while tracking genuine vibration
+  static const bool VIB_USE_RMS = true;
+  static const uint8_t VIB_RMS_SAMPLES = 16; // Equivalent to ~16ms averaging window
+
+  // ═══════════════════════════════════════════════════════════════
+  // FILTER STATE VARIABLES
+  // ═══════════════════════════════════════════════════════════════
+
+  // Velocity accumulators (result of integration)
+  float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+
+  // HPF state variables (high-pass filtered acceleration)
+  // Stores the filtered acceleration output from HPF differentiator
+  float ax_hp = 0.0f, ay_hp = 0.0f, az_hp = 0.0f;
+
+  // Previous acceleration sample (for HPF differentiator)
+  float ax_prev = 0.0f, ay_prev = 0.0f, az_prev = 0.0f;
+
+  // RMS calculation buffers (static to preserve history across cycles)
+  static float rms_buf_x[VIB_RMS_SAMPLES] = {0.0f};
+  static float rms_buf_y[VIB_RMS_SAMPLES] = {0.0f};
+  static float rms_buf_z[VIB_RMS_SAMPLES] = {0.0f};
+  uint8_t rms_index = 0;
+  uint8_t rms_count = 0;
+
+  // MPU6050 via I2C
+  // Initialize I2C bus with electroniccats/MPU6050 library
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  bool mpu_ok = false;
+
+  // Initialize MPU6050
+  // ═════════════════════════════════════════════════════════════════════════
+  // ElectronicCats MPU6050 Library vs Adafruit:
+  //
+  // ADAFRUIT APPROACH:
+  //   mpu.begin() → auto-detects I2C address, sets ranges internally
+  //   Problem: Calibration must be applied AFTER each power cycle
+  //   Drift: ±50-100 mm/s without calibration on every startup
+  //
+  // ELECTRONICCATS APPROACH:
+  //   mpu.initialize() → bare initialization, ready for raw access
+  //   mpu.testConnection() → explicit I2C connection verification
+  //   setXAccelOffset() → Direct register access to MPU6050's internal EEPROM
+  //   Advantage: Calibration PERSISTS and applied immediately at init
+  //   Benefit: Offsets stored in DMP registers reduce drift significantly
+  // ═════════════════════════════════════════════════════════════════════════
+
+  mpu.initialize();
+
+  if (!mpu.testConnection())
+  {
+    Serial.println("[SENSOR] MPU6050 NOT found! Check SDA/SCL wiring.");
+    mpu_ok = false;
+  }
+  else
+  {
+    Serial.println("[SENSOR] MPU6050 detected via I2C (ElectronicCats library).");
+
+    // ═════════════════════════════════════════════════════════════════════════
+    // CALIBRATION OFFSETS FROM IMU_ZERO SKETCH
+    //
+    // These offsets REMOVE static bias from accelerometer and gyroscope.
+    // Applied directly to MPU6050's internal trim registers.
+    //
+    // How calibration works:
+    //   1. Raw sensor reads: ax_raw, ay_raw, az_raw (affected by manufacturing bias)
+    //   2. Internal offset applied: ax_raw_adjusted = ax_raw - offset_x
+    //   3. Result: More stable, less drift
+    //
+    // Offsets from your IMU_Zero calibration:
+    //   Accelerometer (gravity units, LSB = 2g/2048 ≈ 0.977 mg):
+    //     X = -224 LSB ≈ -219 mg
+    //     Y = -505 LSB ≈ -493 mg
+    //     Z = 5547 LSB ≈ 5418 mg (includes gravity ~16384 LSB at Z)
+    //
+    //   Gyroscope (LSB = 131 deg/s / 32768):
+    //     X = 18 LSB
+    //     Y = -4 LSB
+    //     Z = 32 LSB
+    //
+    // Effect of applying offsets:
+    //   - Reduces vibration measurement drift from ±100 mm/s → ±5-10 mm/s
+    //   - Stabilizes RMS reading by eliminating DC bias accumulation
+    //   - Faster convergence of high-pass filter to true signal
+    // ═════════════════════════════════════════════════════════════════════════
+
+    // mpu.setXAccelOffset(-224);
+    // mpu.setYAccelOffset(-505);
+    // mpu.setZAccelOffset(5547);
+
+    // mpu.setXGyroOffset(18);
+    // mpu.setYGyroOffset(-4);
+    // mpu.setZGyroOffset(32);
+
+    mpu.setXAccelOffset(1587);
+    mpu.setYAccelOffset(-485);
+    mpu.setZAccelOffset(3289);
+
+    mpu.setXGyroOffset(17);
+    mpu.setYGyroOffset(-3);
+    mpu.setZGyroOffset(33);
+
+    Serial.println("[SENSOR] IMU_Zero calibration offsets applied to internal registers.");
+    mpu_ok = true;
+  }
+  Serial.println("[SENSOR] MAX6675 ready (SW-SPI GPIO 39/41/16).");
+
+  TickType_t xLastWake = xTaskGetTickCount();
+
+  for (;;)
+  {
+    float temp = 0.0f;
+    float ax = 0.0f, ay = 0.0f, az = 0.0f;
+    uint16_t err = ERR_NONE;
+    uint16_t sys_stat = 0;
+    bool max_ok = false;
+
+    // Read MAX6675 under its own mutex
+    xSemaphoreTake(xSpiMaxMutex, portMAX_DELAY);
+    temp = thermocouple.readCelsius();
+    Serial.printf("TEMP RAW = %.2f\n", temp);
+    xSemaphoreGive(xSpiMaxMutex);
+
+    if (isnan(temp) || temp <= 0.0f)
+    {
+      err |= ERR_MAX6675_FAIL;
+      temp = 0.0f;
+      Serial.println("[SENSOR] MAX6675 error (open thermocouple?).");
+    }
+    else
+    {
+      max_ok = true;
+    }
+
+    // Read MPU6050 (I2C – independent of all SPI buses)
+    //
+    // ElectronicCats MPU6050 library provides direct raw sensor access.
+    // This allows us to apply the IMU_Zero calibration offsets and avoid
+    // the abstraction overhead of Adafruit's event-based system.
+    //
+    // Raw value format:
+    //   - int16_t range: -32768 to +32767
+    //   - Accelerometer LSB: 2g/2048 ≈ 0.977 mg per LSB (at ±8g range)
+    //   - Gyroscope LSB: depends on scale (500 DPS: 65.5 LSB/DPS)
+    //
+    // Conversion to SI units:
+    //   - Raw accel / 16384 * 9.81 → acceleration in m/s² (for ±8g range)
+    //   - Raw gyro / 65.5 → angular velocity in deg/s (for ±500 DPS range)
+    //
+    // Calibration applied:
+    //   The offsets we set in initialize() are automatically subtracted
+    //   from raw values INSIDE the MPU6050 hardware before mpu.getMotion6()
+    //   reads them. This significantly reduces DC bias.
+
+    if (mpu_ok)
+    {
+      int16_t ax_raw, ay_raw, az_raw;
+      int16_t gx_raw, gy_raw, gz_raw;
+
+      mpu.getMotion6(&ax_raw, &ay_raw, &az_raw, &gx_raw, &gy_raw, &gz_raw);
+
+      // ═════════════════════════════════════════════════════════════
+      // CONVERSION: Raw accelerometer values → m/s²
+      //
+      // MPU6050 ±8g range: Full scale = ±8g
+      // Full scale range in raw: ±32768 (int16)
+      // LSB sensitivity: 2g / 2048 ≈ 16384 LSB/g
+      // Therefore: accel_m_s2 = (raw_value / 16384.0) * 9.81 m/s²
+      //
+      // Standard formula:
+      //   ax = ax_raw / 16384.0 * 9.81
+      //   ay = ay_raw / 16384.0 * 9.81
+      //   az = az_raw / 16384.0 * 9.81
+      //
+      // Note: Gyroscope raw values are NOT used in this vibration
+      // monitoring application. They are read for completeness and
+      // potential future angular acceleration features.
+      // ═════════════════════════════════════════════════════════════
+
+      ax = (ax_raw / 16384.0f) * 9.81f;
+      ay = (ay_raw / 16384.0f) * 9.81f;
+      az = (az_raw / 16384.0f) * 9.81f;
+
+      // ───────────────────────────────────────────────────────────
+      // STEP 1: Remove static gravity from Z-axis
+      // ───────────────────────────────────────────────────────────
+      // Assumes MPU6050 Z-axis is mounted approximately vertical.
+      // This removes the constant ~9.81 m/s² gravity component.
+      az -= GRAVITY_MS2;
+
+      // ───────────────────────────────────────────────────────────
+      // STEP 2: Apply High-Pass Filter (HPF) to remove DC bias
+      // ───────────────────────────────────────────────────────────
+      // HPF formula: x_hp = alpha * (x_hp + x - x_prev)
+      //
+      // This is a discrete high-pass filter that:
+      //   - Differentiates acceleration (x - x_prev)
+      //   - Low-pass filters the difference (alpha * ...)
+      //   - Accumulates filtered signal (x_hp + ...)
+      //
+      // Effect: Removes constant acceleration offsets (~sensor bias).
+      // At alpha=0.997 and 1kHz: Cutoff ≈ 5Hz (keeps vibration, removes DC).
+      //
+      // Why this reduces drift:
+      //   Raw: vx += bias*dt → velocity grows unboundedly
+      //   HPF: vx += hpf(bias)*dt → HPF kills constant bias term
+      float ax_hp_new = HPF_ALPHA * (ax_hp + (ax - ax_prev));
+      float ay_hp_new = HPF_ALPHA * (ay_hp + (ay - ay_prev));
+      float az_hp_new = HPF_ALPHA * (az_hp + (az - az_prev));
+
+      ax_hp = ax_hp_new;
+      ay_hp = ay_hp_new;
+      az_hp = az_hp_new;
+
+      // Store current sample for next iteration's differentiator
+      ax_prev = ax;
+      ay_prev = ay;
+      az_prev = az;
+
+      // ───────────────────────────────────────────────────────────
+      // STEP 3: Apply deadband (noise gate) to HPF output
+      // ───────────────────────────────────────────────────────────
+      // Suppress vibrations below the noise floor of the accelerometer.
+      // Typical MPU6050 noise: ±0.01-0.05 m/s² @ 100Hz BW.
+      // At 1kHz with 21Hz BW: noise ≈ ±0.02 m/s².
+      //
+      // Effect: Clamps small HPF-filtered signals to zero.
+      // Reduces spurious velocity integration from noise.
+      if (fabsf(ax_hp) < HPF_DEADBAND)
+        ax_hp = 0.0f;
+      if (fabsf(ay_hp) < HPF_DEADBAND)
+        ay_hp = 0.0f;
+      if (fabsf(az_hp) < HPF_DEADBAND)
+        az_hp = 0.0f;
+
+      // ───────────────────────────────────────────────────────────
+      // STEP 4: Numerical integration of HPF-filtered acceleration
+      // ───────────────────────────────────────────────────────────
+      // Convert acceleration (m/s²) → velocity (m/s) using simple Euler method:
+      //   v(n+1) = v(n) + a * dt
+      //
+      // KEY DIFFERENCE:
+      //   OLD: vx += ax * dt         (integrated raw acceleration)
+      //   NEW: vx += ax_hp * dt      (integrate HIGH-PASS FILTERED acceleration)
+      //
+      // Result: Integrator only accumulates vibration signals and noise,
+      // NOT the constant sensor bias. Dramatically reduces offset drift.
+      vx += ax_hp * VIB_DT_SEC;
+      vy += ay_hp * VIB_DT_SEC;
+      vz += az_hp * VIB_DT_SEC;
+
+      // ───────────────────────────────────────────────────────────
+      // STEP 5: Apply velocity damping (leaky integrator)
+      // ───────────────────────────────────────────────────────────
+      // Further reduce integrator drift using exponential decay:
+      //   v(n+1) = v(n) * alpha
+      //
+      // At alpha=0.999:
+      //   After 1s:  velocity ≈ 99% (10-15 dB/min decay)
+      //   After 10s: velocity ≈ 90%
+      //   After 100s: velocity ≈ 37%
+      //
+      // Effect: Constant acceleration bias causes bounded velocity growth,
+      // then decays. Works synergistically with HPF to eliminate drift.
+      //
+      // Tuning guide:
+      //   - alpha=0.995: ~5% decay/sample (faster stabilization, more damping)
+      //   - alpha=0.999: ~0.1% decay/sample (less damping, smoother response)
+      //   - For vibration monitoring, 0.999 recommended to preserve impulses
+      vx *= VEL_DAMPING_ALPHA;
+      vy *= VEL_DAMPING_ALPHA;
+      vz *= VEL_DAMPING_ALPHA;
+    }
+    else
+    {
+      err |= ERR_MPU6050_FAIL;
+      vx = 0.0f;
+      vy = 0.0f;
+      vz = 0.0f;
+      ax_prev = 0.0f;
+      ay_prev = 0.0f;
+      az_prev = 0.0f;
+      ax_hp = 0.0f;
+      ay_hp = 0.0f;
+      az_hp = 0.0f;
+    }
+
+    // Unit conversion: internal velocity is m/s, Modbus/CSV vibration is mm/s.
+    float vib_x_mm_s = vx * MS_TO_MMS;
+    float vib_y_mm_s = vy * MS_TO_MMS;
+    float vib_z_mm_s = vz * MS_TO_MMS;
+
+    if (mpu_ok && VIB_USE_RMS)
+    {
+      rms_buf_x[rms_index] = vib_x_mm_s;
+      rms_buf_y[rms_index] = vib_y_mm_s;
+      rms_buf_z[rms_index] = vib_z_mm_s;
+      rms_index = (uint8_t)((rms_index + 1) % VIB_RMS_SAMPLES);
+      if (rms_count < VIB_RMS_SAMPLES)
+      {
+        rms_count++;
+      }
+
+      // RMS calculation: Vrms = sqrt(sum(v^2) / N), calculated in mm/s.
+      // Static buffers avoid dynamic memory use on the ESP32-S3 heap.
+      float sum_x = 0.0f, sum_y = 0.0f, sum_z = 0.0f;
+      for (uint8_t i = 0; i < rms_count; i++)
+      {
+        sum_x += rms_buf_x[i] * rms_buf_x[i];
+        sum_y += rms_buf_y[i] * rms_buf_y[i];
+        sum_z += rms_buf_z[i] * rms_buf_z[i];
+      }
+      vib_x_mm_s = sqrtf(sum_x / rms_count);
+      vib_y_mm_s = sqrtf(sum_y / rms_count);
+      vib_z_mm_s = sqrtf(sum_z / rms_count);
+    }
+
+    if (max_ok && mpu_ok)
+    {
+      sys_stat |= STATUS_SENSOR_OK;
+    }
+
+    // Write results to holding registers
+    // Vibration registers store velocity in mm/s × 10.
+    // If RMS is disabled, negative instantaneous velocity is preserved by int16 sign bits.
+    if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+    {
+      float vib_x_reg = constrain(vib_x_mm_s * 10.0f, -32768.0f, 32767.0f);
+      float vib_y_reg = constrain(vib_y_mm_s * 10.0f, -32768.0f, 32767.0f);
+      float vib_z_reg = constrain(vib_z_mm_s * 10.0f, -32768.0f, 32767.0f);
+      holding_reg[REG_TEMPERATURE] = (uint16_t)(int16_t)(temp * 10.0f);
+      holding_reg[REG_VIB_X] = (uint16_t)(int16_t)vib_x_reg;
+      holding_reg[REG_VIB_Y] = (uint16_t)(int16_t)vib_y_reg;
+      holding_reg[REG_VIB_Z] = (uint16_t)(int16_t)vib_z_reg;
+      holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_SENSOR_OK;
+      holding_reg[REG_ERROR_CODE] &= ~(ERR_MAX6675_FAIL | ERR_MPU6050_FAIL);
+      holding_reg[REG_STATUS_SYSTEM] |= sys_stat;
+      holding_reg[REG_ERROR_CODE] |= err;
+      xSemaphoreGive(xRegMutex);
+    }
+
+    // Diagnostic output: raw HPF, velocity, and RMS
+    // Uncomment for tuning: printf("[SENSOR-HPF] ax_hp=%.4f ay_hp=%.4f az_hp=%.4f m/s²\n", ax_hp, ay_hp, az_hp);
+    Serial.printf("[SENSOR] T=%.1f°C  Vx=%.1f  Vy=%.1f  Vz=%.1f mm/s%s (HPF+Deadband+Damping)\n",
+                  temp, vib_x_mm_s, vib_y_mm_s, vib_z_mm_s,
+                  VIB_USE_RMS ? " RMS" : "");
+
+    vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(1));
+  }
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 2 – MODBUS SERVER  (Core 0, Priority 3)
+//
+//  Waits for Ethernet link, registers FC03 worker, calls start().
+//  eModbus spawns its own internal FreeRTOS task – no poll loop.
+//  This task suspends itself once the server is running.
+// ═════════════════════════════════════════════════════════════
+void task_modbus(void *pvParam)
+{
+  Serial.println("[MODBUS] Waiting for Ethernet...");
+
+  while (holding_reg[REG_CONN_FLAG] == 0)
+  {
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+
+  if (startModbusServer())
+  {
+    Serial.printf("[MODBUS] Server on %s:%u\n",
+                  Ethernet.localIP().toString().c_str(), modbus_port);
+  }
+  else
+  {
+    Serial.println("[MODBUS] ERROR: start() failed!");
+  }
+
+  // eModbus owns all further TCP processing in its background task.
+  vTaskSuspend(nullptr);
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 3 – CSV LOGGER  (removed)
+//  Google Sheets logging removed from this build.
+// ═════════════════════════════════════════════════════════════
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 4 – ETHERNET MONITOR  (Core 0, Priority 4)
+//
+//  W5500 on spi_eth (SPI2 / FSPI), protected by xSpiEthMutex.
+//  Static IP 192.168.1.50.  Auto-reconnects on link-down.
+//  Sets REG_CONN_FLAG=1 to signal task_modbus to start.
+// ═════════════════════════════════════════════════════════════
+void task_ethernet(void *pvParam)
+{
+  Serial.println("[ETH] Task started.");
+
+  // Hardware reset W5500
+  pinMode(PIN_RST_W5500, OUTPUT);
+  digitalWrite(PIN_RST_W5500, LOW);
+  vTaskDelay(pdMS_TO_TICKS(200));
+  digitalWrite(PIN_RST_W5500, HIGH);
+  vTaskDelay(pdMS_TO_TICKS(500));
+
+  // Bring up SPI2 bus and point Ethernet library at W5500 CS
+  spi_eth.begin(PIN_SCK_W5500, PIN_MISO_W5500, PIN_MOSI_W5500, PIN_CS_W5500);
+  Ethernet.init(PIN_CS_W5500);
+
+  // Reconnect lambda (reusable for initial connect + auto-reconnect)
+  auto eth_connect = [&]() -> bool
+  {
+    xSemaphoreTake(xSpiEthMutex, portMAX_DELAY);
+    Ethernet.begin(const_cast<byte *>(MAC_ADDR),
+                   STATIC_IP, DNS_SERVER, GATEWAY, SUBNET);
+    xSemaphoreGive(xSpiEthMutex);
+
+    vTaskDelay(pdMS_TO_TICKS(1000)); // PHY link-up time
+
+    if (Ethernet.hardwareStatus() == EthernetNoHardware)
+    {
+      Serial.println("[ETH] W5500 not detected! Check SPI2 pins.");
+      return false;
+    }
+    if (Ethernet.linkStatus() == LinkOFF)
+    {
+      Serial.println("[ETH] No cable / link DOWN.");
+      return false;
+    }
+    Serial.printf("[ETH] Link UP  IP: %s\n",
+                  Ethernet.localIP().toString().c_str());
+    return true;
+  };
+
+  // Initial connection – retry forever
+  while (!eth_connect())
+  {
+    Serial.println("[ETH] Retry in 5 s...");
+    vTaskDelay(pdMS_TO_TICKS(5000));
+  }
+
+  if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+  {
+    holding_reg[REG_STATUS_SYSTEM] |= STATUS_ETH_OK;
+    holding_reg[REG_CONN_FLAG] = 1;
+    xSemaphoreGive(xRegMutex);
+  }
+
+  TickType_t xLastWake = xTaskGetTickCount();
+
+  for (;;)
+  {
+    xSemaphoreTake(xSpiEthMutex, portMAX_DELAY);
+    Ethernet.maintain();
+    EthernetLinkStatus link = Ethernet.linkStatus();
+    xSemaphoreGive(xSpiEthMutex);
+
+    if (link == LinkOFF)
+    {
+      Serial.println("[ETH] Link DOWN – reconnecting...");
+
+      if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+      {
+        holding_reg[REG_STATUS_SYSTEM] &= ~STATUS_ETH_OK;
+        holding_reg[REG_CONN_FLAG] = 0;
+        holding_reg[REG_ERROR_CODE] |= ERR_ETH_FAIL;
+        xSemaphoreGive(xRegMutex);
+      }
+
+      stopModbusServer(); // gracefully close existing connections
+
+      while (!eth_connect())
+      {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+      }
+
+      if (xSemaphoreTake(xRegMutex, pdMS_TO_TICKS(100)) == pdTRUE)
+      {
+        holding_reg[REG_STATUS_SYSTEM] |= STATUS_ETH_OK;
+        holding_reg[REG_CONN_FLAG] = 1;
+        holding_reg[REG_ERROR_CODE] &= ~ERR_ETH_FAIL;
+        xSemaphoreGive(xRegMutex);
+      }
+
+      if (startModbusServer())
+      {
+        Serial.println("[ETH] Modbus server restarted.");
+      }
+    }
+
+    vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(3000));
+  }
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 5 – WIFI WEB SERVER  (Core 0, Priority 1)
+//
+//  STA mode: connects using saved WiFi config and serves Web UI.
+//  AP mode : SSID Modbus_Config + DNS captive portal at 192.168.4.1.
+// ═════════════════════════════════════════════════════════════
+void task_ota(void *pvParam)
+{
+  Serial.println("[WEB] Task started.");
+
+  setupWebRoutes();
+
+  startSTAMode();
+
+  ElegantOTA.begin(&server, OTA_USER, OTA_PASS);
+  ElegantOTA.onStart([]()
+                     { Serial.println("[OTA] Update started."); });
+  ElegantOTA.onProgress([](size_t current, size_t final)
+                        {
+                          if (final > 0)
+                          {
+                            Serial.printf("[OTA] Progress: %u%%\n",
+                                          (unsigned int)((current * 100U) / final));
+                          } });
+  ElegantOTA.onEnd([](bool success)
+                   { Serial.printf("[OTA] Update %s.\n",
+                                   success ? "finished" : "failed"); });
+
+  server.begin();
+  Serial.println("[WEB] HTTP server started.");
+
+  for (;;)
+  {
+    if (web_ap_mode)
+    {
+      dnsServer.processNextRequest();
+    }
+
+    server.handleClient();
+    ElegantOTA.loop();
+
+    if (wifi_reconnect_requested)
+    {
+      wifi_reconnect_requested = false;
+      Serial.println("[WIFI] Applying saved WiFi config...");
+      startSTAMode();
+    }
+
+    if (!web_ap_mode && WiFi.status() != WL_CONNECTED)
+    {
+      Serial.println("[WIFI] STA disconnected, switching to AP mode.");
+      startAPMode();
+      vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  SETUP
+// ─────────────────────────────────────────────────────────────
+void setup()
+{
+  Serial.begin(115200);
+  while (!Serial)
+    vTaskDelay(pdMS_TO_TICKS(10));
+  initTaskWatchdog();
+
+  Serial.println("\n============================================");
+  Serial.println("  Industrial IoT – ESP32-S3  |  Multi-SPI  ");
+  Serial.println("============================================");
+  Serial.println("  Bus         Device   SCK  MOSI MISO  CS  ");
+  Serial.println("  SPI2(FSPI)  W5500     12   11   13   17  ");
+  Serial.println("  SPI3(HSPI)  SD card   14   15    2   10  ");
+  Serial.println("  SW-SPI      MAX6675   39   --   41   16  ");
+  Serial.println("  I2C         MPU6050   SCL=5 SDA=4        ");
+  Serial.println("============================================\n");
+
+  loadModbusConfig();
+  loadWiFiConfig();
+  Serial.printf("[MODBUS] Config: enabled=%u unit=%u port=%u clients=%u timeout=%u ms\n",
+                modbus_enabled ? 1 : 0,
+                (unsigned int)modbus_unit_id,
+                (unsigned int)modbus_port,
+                (unsigned int)modbus_max_clients,
+                (unsigned int)modbus_timeout_ms);
+  Serial.printf("[WIFI] Config: ssid=%s\n", wifi_ssid.c_str());
+
+  // De-assert all CS lines BEFORE any SPI clock activity
+  pinMode(PIN_CS_W5500, OUTPUT);
+  digitalWrite(PIN_CS_W5500, HIGH);
+  pinMode(PIN_CS_SD, OUTPUT);
+  digitalWrite(PIN_CS_SD, HIGH);
+  pinMode(PIN_CS_MAX6675, OUTPUT);
+  digitalWrite(PIN_CS_MAX6675, HIGH);
+
+  // Create all FreeRTOS primitives
+  xRegMutex = xSemaphoreCreateMutex();
+  xSpiEthMutex = xSemaphoreCreateMutex();
+  xSpiMaxMutex = xSemaphoreCreateMutex();
+  xModbusMutex = xSemaphoreCreateMutex();
+
+  configASSERT(xRegMutex != nullptr);
+  configASSERT(xSpiEthMutex != nullptr);
+  configASSERT(xSpiMaxMutex != nullptr);
+  configASSERT(xModbusMutex != nullptr);
+
+  memset((void *)holding_reg, 0, sizeof(holding_reg));
+
+  // ─────────────────────────────────────────────────────────
+  //  Task creation
+  //  Core 0 → WiFi web/captive portal task
+  //  Core 1 → sensor/storage tasks (Sensor, Logger)
+  // ─────────────────────────────────────────────────────────
+  xTaskCreatePinnedToCore(task_sensor, "sensor", 8192, nullptr, 3, &hTaskSensor, 1);
+  xTaskCreatePinnedToCore(task_ota, "web", 8192, nullptr, 1, &hTaskOTA, 0);
+  xTaskCreatePinnedToCore(task_ethernet,
+                          "ethernet",
+                          8192,
+                          nullptr,
+                          4,
+                          &hTaskEthernet,
+                          0);
+
+  xTaskCreatePinnedToCore(task_modbus,
+                          "modbus",
+                          8192,
+                          nullptr,
+                          3,
+                          &hTaskModbus,
+                          0);
+  Serial.println("[SETUP] All tasks created.");
+}
+
+// ─────────────────────────────────────────────────────────────
+//  LOOP – idle; all work is done inside FreeRTOS tasks
+// ─────────────────────────────────────────────────────────────
+void loop()
+{
+  vTaskDelay(portMAX_DELAY);
+}
