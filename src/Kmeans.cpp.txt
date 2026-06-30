@@ -1,0 +1,326 @@
+/*
+ * =============================================================================
+ *  INFERENSI K-MEANS REAL-TIME — SUHU (MAX6675) + GETARAN (MPU6050)
+ * =============================================================================
+ *  - LOGGER CSV DIMATIKAN. Fokus ke inferensi/deteksi anomali real-time.
+ *  - Metode pembacaan & pemrosesan sensor TIDAK diubah (sama persis dgn sketch
+ *    akuisisi: MAX6675 non-blocking, MPU6050 -> HPF -> integrasi -> v_rms).
+ *  - Output serial sekarang berupa status inferensi yang mudah dibaca + LED.
+ * =============================================================================
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include "max6675.h"
+
+// =========================== PIN MAX6675 ====================================
+const int thermoDO  = 41;
+const int thermoCS  = 16;
+const int thermoCLK = 39;
+MAX6675 thermocouple(thermoCLK, thermoCS, thermoDO);
+
+// =========================== PIN I2C MPU6050 ================================
+const int     MPU_SDA  = 4;
+const int     MPU_SCL  = 5;
+const uint8_t MPU_ADDR = 0x68;   // 0x68 (AD0=GND) atau 0x69 (AD0=VCC)
+
+// =========================== OFFSET IMU (dari hasil IMU_Zero) ===============
+// >>> SESUAIKAN dengan hasil IMU_Zero kamu <<<
+const int16_t AX_OFFSET = 1588;
+const int16_t AY_OFFSET = -450;
+const int16_t AZ_OFFSET = 3777;
+const int16_t GX_OFFSET = 18;
+const int16_t GY_OFFSET = -3;
+const int16_t GZ_OFFSET = 33;
+
+// =========================== KALIBRASI SUHU =================================
+const float OFFSET_C = 0.00;     // offset kalibrasi suhu (°C) dari Tahap 3
+const float ALPHA    = 0.10;     // EMA untuk stable_c
+
+// =========================== PARAMETER GETARAN ==============================
+const float ACCEL_LSB_PER_G = 16384.0;   // ±2g
+const float G_MS2           = 9.80665;
+
+// Cutoff frequency HPF — HARUS sama dengan saat ambil data latih
+const float HPF_CUTOFF_ACCEL_HZ = 0.5;
+const float HPF_CUTOFF_VEL_HZ   = 1.0;
+
+const int   RMS_WINDOW = 64;              // sliding window v_rms
+
+// =========================== TIMING =========================================
+const unsigned long VIB_INTERVAL_MS  = 100;   // 10 Hz getaran
+const unsigned long TEMP_SAMPLE_MS   = 250;   // jeda baca MAX6675
+const int           TEMP_AVG_SAMPLES = 5;     // rata-rata suhu
+
+// ============================================================================
+// ============ MODEL K-MEANS (dari kmeans_model.h) ===========================
+//  Ganti blok ini setiap kali kamu melatih ulang modelnya.
+// ============================================================================
+#define KM_K 2
+#define KM_NFEAT 2
+const float KM_THRESHOLD = 3.5924f;   // tetap
+
+const float KM_MEAN[2] = {30.885503f, 1.080947f};
+const float KM_STD[2]  = {2.000000f,  0.074931f};   // <-- suhu dilonggarkan
+
+const float KM_CENTROIDS[2][2] = {
+  {0.057026f, -0.015949f},
+  {-0.191410f, 0.053533f},
+};
+
+// LED indikator anomali (sesuaikan dgn board; ESP32-S3 sering GPIO 48/2)
+#define LED_PIN 2
+
+// Debounce: anomali dialarmkan jika di atas ambang N kali berturut-turut
+const int ANOMALY_PERSIST = 10;   // 10 sampel @10Hz = 1 detik
+int  anomalyCounter = 0;
+bool alarmState     = false;
+
+// Cetak status berkala (tiap berapa sampel)
+const int PRINT_EVERY = 10;       // 10 sampel @10Hz = tiap 1 detik
+int printCounter = 0;
+// ============================================================================
+
+// =========================== STATE SUHU =====================================
+float rawTemp = NAN, calibratedTemp = NAN, stableTemp = NAN;
+float tempAccum = 0;
+int   tempCount = 0;
+unsigned long lastTempSample = 0;
+
+// =========================== STATE GETARAN ==================================
+unsigned long lastVib    = 0;
+unsigned long lastMicros = 0;
+
+// Koefisien HPF — dihitung di setup() dari cutoff Hz
+float hpfAlphaAccel = 0.0;
+float hpfAlphaVel   = 0.0;
+
+// State HPF accel (x[n-1] dan y[n-1] per sumbu)
+float axRawPrev = 0, ayRawPrev = 0, azRawPrev = 0;
+float axHpPrev  = 0, ayHpPrev  = 0, azHpPrev  = 0;
+
+// Kecepatan hasil integrasi
+float vx = 0, vy = 0, vz = 0;
+
+// State HPF velocity
+float vxRawPrev = 0, vyRawPrev = 0, vzRawPrev = 0;
+float vxHpPrev  = 0, vyHpPrev  = 0, vzHpPrev  = 0;
+
+// Ring buffer v_total^2 untuk RMS sliding window
+float vtotSq[RMS_WINDOW];
+int   vtotIdx  = 0;
+bool  vtotFull = false;
+
+// =========================== HELPER MPU6050 =================================
+
+void mpuWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+void mpuWriteOffset(uint8_t regH, int16_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(regH);
+  Wire.write((val >> 8) & 0xFF);
+  Wire.write(val & 0xFF);
+  Wire.endTransmission();
+}
+
+bool mpuReadAccel(float &gx, float &gy, float &gz) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);   // ACCEL_XOUT_H
+  if (Wire.endTransmission(false) != 0) return false;
+  Wire.requestFrom((int)MPU_ADDR, 6, (int)true);
+  if (Wire.available() < 6) return false;
+  int16_t rx = (Wire.read() << 8) | Wire.read();
+  int16_t ry = (Wire.read() << 8) | Wire.read();
+  int16_t rz = (Wire.read() << 8) | Wire.read();
+  gx = rx / ACCEL_LSB_PER_G;
+  gy = ry / ACCEL_LSB_PER_G;
+  gz = rz / ACCEL_LSB_PER_G;
+  return true;
+}
+
+// HPF orde-1: y[n] = alpha * (y[n-1] + x[n] - x[n-1])
+inline float hpf(float x, float &xPrev, float &yPrev, float alpha) {
+  float y = alpha * (yPrev + x - xPrev);
+  xPrev = x;
+  yPrev = y;
+  return y;
+}
+
+// =========================== INFERENSI K-MEANS ==============================
+
+int kmClassify(float stable_c, float v_rms, float* outDist) {
+  // normalisasi z-score (HARUS sama dengan saat training)
+  float x0 = (stable_c - KM_MEAN[0]) / KM_STD[0];
+  float x1 = (v_rms    - KM_MEAN[1]) / KM_STD[1];
+
+  int   best = 0;
+  float bestDist = 1e30;
+  for (int k = 0; k < KM_K; k++) {
+    float d0 = x0 - KM_CENTROIDS[k][0];
+    float d1 = x1 - KM_CENTROIDS[k][1];
+    float d  = sqrtf(d0*d0 + d1*d1);
+    if (d < bestDist) { bestDist = d; best = k; }
+  }
+  *outDist = bestDist;
+  return best;
+}
+
+void kmEvaluate(float stable_c, float v_rms) {
+  float dist;
+  int   cluster = kmClassify(stable_c, v_rms, &dist);
+  bool  over    = (dist > KM_THRESHOLD);
+
+  anomalyCounter = over ? (anomalyCounter + 1) : 0;
+  bool alarm = (anomalyCounter >= ANOMALY_PERSIST);
+  digitalWrite(LED_PIN, alarm ? HIGH : LOW);
+
+  // Alert saat status berubah
+  if (alarm != alarmState) {
+    alarmState = alarm;
+    Serial.println(alarm ? ">>> ANOMALI TERDETEKSI <<<"
+                         : ">>> kembali NORMAL <<<");
+  }
+
+  // Status berkala (tiap PRINT_EVERY sampel)
+  if (++printCounter >= PRINT_EVERY) {
+    printCounter = 0;
+    Serial.print("suhu=");    Serial.print(stable_c, 2); Serial.print(" C  ");
+    Serial.print("v_rms=");   Serial.print(v_rms, 3);    Serial.print(" mm/s  ");
+    Serial.print("cluster="); Serial.print(cluster);
+    Serial.print("  dist=");  Serial.print(dist, 2);
+    Serial.print("/");        Serial.print(KM_THRESHOLD, 2);
+    Serial.print("  -> ");    Serial.println(alarm ? "ANOMALI" : "normal");
+  }
+}
+
+// =========================== BACA SUHU (non-blocking) =======================
+void readTempSample() {
+  float t = thermocouple.readCelsius();
+  if (!isnan(t) && t >= 0 && t <= 1024) {
+    tempAccum += t;
+    tempCount++;
+  }
+  if (tempCount >= TEMP_AVG_SAMPLES) {
+    rawTemp        = tempAccum / tempCount;
+    calibratedTemp = rawTemp + OFFSET_C;
+    if (isnan(stableTemp)) stableTemp = calibratedTemp;
+    else stableTemp = ALPHA * calibratedTemp + (1.0 - ALPHA) * stableTemp;
+    tempAccum = 0;
+    tempCount = 0;
+  }
+}
+
+// =========================== SETUP ==========================================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  // --- Hitung koefisien HPF dari cutoff frequency ---
+  float dt = VIB_INTERVAL_MS / 1000.0;
+  {
+    float rc = 1.0 / (2.0 * PI * HPF_CUTOFF_ACCEL_HZ);
+    hpfAlphaAccel = rc / (rc + dt);
+  }
+  {
+    float rc = 1.0 / (2.0 * PI * HPF_CUTOFF_VEL_HZ);
+    hpfAlphaVel = rc / (rc + dt);
+  }
+
+  // --- Init MPU6050 ---
+  Wire.begin(MPU_SDA, MPU_SCL);
+  Wire.setClock(400000);
+
+  mpuWrite(0x6B, 0x00);   // PWR_MGMT_1: bangun dari sleep
+  mpuWrite(0x1C, 0x00);   // ACCEL_CONFIG: ±2g
+  mpuWrite(0x1B, 0x00);   // GYRO_CONFIG: ±250°/s
+  mpuWrite(0x1A, 0x05);   // CONFIG: DLPF ~10 Hz
+  delay(100);
+
+  // --- Terapkan offset IMU ---
+  mpuWriteOffset(0x06, AX_OFFSET);
+  mpuWriteOffset(0x08, AY_OFFSET);
+  mpuWriteOffset(0x0A, AZ_OFFSET);
+  mpuWriteOffset(0x13, GX_OFFSET);
+  mpuWriteOffset(0x15, GY_OFFSET);
+  mpuWriteOffset(0x17, GZ_OFFSET);
+  delay(100);
+
+  memset(vtotSq, 0, sizeof(vtotSq));
+
+  // --- Banner mode inferensi (logger CSV dimatikan) ---
+  Serial.println("=== MODE INFERENSI K-MEANS (logger CSV nonaktif) ===");
+  Serial.print("K="); Serial.print(KM_K);
+  Serial.print("  ambang="); Serial.println(KM_THRESHOLD, 2);
+  Serial.println("Menunggu sensor siap...");
+
+  lastMicros = micros();
+}
+
+// =========================== LOOP ===========================================
+void loop() {
+  unsigned long now = millis();
+
+  // --- 1) Baca MAX6675 perlahan, non-blocking (SAMA) ---
+  if (now - lastTempSample >= TEMP_SAMPLE_MS) {
+    lastTempSample = now;
+    readTempSample();
+  }
+
+  // --- 2) Getaran 10 Hz (SAMA) ---
+  if (now - lastVib >= VIB_INTERVAL_MS) {
+    lastVib = now;
+
+    float gx, gy, gz;
+    if (!mpuReadAccel(gx, gy, gz)) return;
+
+    unsigned long mnow = micros();
+    float dt = (mnow - lastMicros) / 1e6;
+    lastMicros = mnow;
+    if (dt <= 0 || dt > 1.0) dt = VIB_INTERVAL_MS / 1000.0;
+
+    float axR = gx * G_MS2;
+    float ayR = gy * G_MS2;
+    float azR = gz * G_MS2;
+
+    float axAC = hpf(axR, axRawPrev, axHpPrev, hpfAlphaAccel);
+    float ayAC = hpf(ayR, ayRawPrev, ayHpPrev, hpfAlphaAccel);
+    float azAC = hpf(azR, azRawPrev, azHpPrev, hpfAlphaAccel);
+
+    vx += axAC * dt;
+    vy += ayAC * dt;
+    vz += azAC * dt;
+
+    float vxf = hpf(vx, vxRawPrev, vxHpPrev, hpfAlphaVel);
+    float vyf = hpf(vy, vyRawPrev, vyHpPrev, hpfAlphaVel);
+    float vzf = hpf(vz, vzRawPrev, vzHpPrev, hpfAlphaVel);
+
+    float vxmm = vxf * 1000.0;
+    float vymm = vyf * 1000.0;
+    float vzmm = vzf * 1000.0;
+    float vtot = sqrt(vxmm*vxmm + vymm*vymm + vzmm*vzmm);
+
+    vtotSq[vtotIdx] = vtot * vtot;
+    vtotIdx = (vtotIdx + 1) % RMS_WINDOW;
+    if (vtotIdx == 0) vtotFull = true;
+    int n = vtotFull ? RMS_WINDOW : vtotIdx;
+    float s = 0;
+    for (int i = 0; i < n; i++) s += vtotSq[i];
+    float meanSq = s / n;
+    if (meanSq < 0) meanSq = 0;
+    float vrms = sqrt(meanSq);
+
+    // Tunggu suhu siap
+    if (isnan(stableTemp)) return;
+
+    // --- LOGGER CSV DIHAPUS. Langsung inferensi ---
+    kmEvaluate(stableTemp, vrms);
+  }
+}

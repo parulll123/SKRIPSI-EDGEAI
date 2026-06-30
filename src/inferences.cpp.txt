@@ -1,0 +1,482 @@
+/**
+ * ============================================================
+ *  Industrial IoT – ESP32-S3  |  INFERENSI K-MEANS + SERIAL JSON
+ * ============================================================
+ *  Hardware  : W5500 (NONAKTIF), MAX6675, MPU6050, microSD
+ *
+ *  MODE INI  : Modbus TCP DINONAKTIFKAN.
+ *              Output data via Serial (115200 baud) format JSON
+ *              satu baris per sampel → dikonsumsi Python logger
+ *              → disimpan ke database (SQLite / PostgreSQL / MySQL).
+ *
+ *  Format output Serial (10 Hz, tiap siklus sensor):
+ *  {"ms":12345,"temp":30.45,"vrms":1.083,"cluster":0,"dist":0.12,"anomaly":0,"status":1,"err":0}
+ *
+ *  Kolom JSON:
+ *    ms       – millis() sejak boot (uint32)
+ *    temp     – suhu stabil °C (float, 2 desimal)
+ *    vrms     – kecepatan RMS mm/s (float, 3 desimal)
+ *    cluster  – index cluster K-means (int)
+ *    dist     – jarak ke centroid (float, 4 desimal)
+ *    anomaly  – 0=normal, 1=ANOMALI (int)
+ *    status   – bitfield STATUS_* (uint16)
+ *    err      – bitfield ERR_*    (uint16)
+ *
+ *  ┌─────────────────────────────────────────────────────┐
+ *  │  MULTI-SPI ARCHITECTURE (3 independent SPI buses)   │
+ *  ├──────────────┬───────────────────────────────────────┤
+ *  │  Bus         │  Device   SCK  MOSI MISO  CS          │
+ *  ├──────────────┼───────────────────────────────────────┤
+ *  │  SPI3(HSPI)  │  SD card  14   15   2     10          │
+ *  │  SW-SPI      │  MAX6675  39   --   41    16          │
+ *  │  I2C         │  MPU6050  SCL=5     SDA=4             │
+ *  └──────────────┴───────────────────────────────────────┘
+ *
+ *  W5500 TIDAK diinisialisasi di mode ini.
+ * ============================================================
+ */
+
+// ─────────────────────────────────────────────────────────────
+//  INCLUDES
+// ─────────────────────────────────────────────────────────────
+#include <Arduino.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <math.h>
+#include <max6675.h>
+#include <SD.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+
+// ─────────────────────────────────────────────────────────────
+//  PIN DEFINITIONS
+// ─────────────────────────────────────────────────────────────
+#define PIN_I2C_SDA      4
+#define PIN_I2C_SCL      5
+
+// SPI3 (HSPI) ── SD Card
+#define PIN_SCK_SD      14
+#define PIN_MOSI_SD     15
+#define PIN_MISO_SD      2
+#define PIN_CS_SD       10
+
+// SW-SPI ── MAX6675
+#define PIN_SCK_MAX6675  39
+#define PIN_MISO_MAX6675 41
+#define PIN_CS_MAX6675   16
+
+// Output fisik anomali (LED/relay). -1 = nonaktif.
+#define ANOMALY_OUT_PIN  21
+
+// ─────────────────────────────────────────────────────────────
+//  STATUS / ERROR BITS  (tetap sama, untuk field JSON)
+// ─────────────────────────────────────────────────────────────
+#define STATUS_SENSOR_OK  0x0001
+#define STATUS_SD_OK      0x0002
+
+#define ERR_NONE          0x0000
+#define ERR_MAX6675_FAIL  0x0001
+#define ERR_MPU6050_FAIL  0x0002
+#define ERR_SD_FAIL       0x0004
+
+// ─────────────────────────────────────────────────────────────
+//  MODEL K-MEANS
+// ─────────────────────────────────────────────────────────────
+#define KM_K 2
+const float KM_THRESHOLD = 3.5924f;
+const float KM_MEAN[2]   = {30.885503f, 1.080947f};
+const float KM_STD[2]    = {2.000000f,  0.074931f};
+const float KM_CENTROIDS[KM_K][2] = {
+  { 0.057026f, -0.015949f},
+  {-0.191410f,  0.053533f},
+};
+
+// Debounce anomali
+const int ANOMALY_PERSIST = 10;
+int  anomalyCounter = 0;
+bool alarmState     = false;
+
+// ─────────────────────────────────────────────────────────────
+//  PARAMETER SENSOR / PIPELINE
+// ─────────────────────────────────────────────────────────────
+const uint8_t MPU_ADDR        = 0x68;
+const float   ACCEL_LSB_PER_G = 16384.0f;
+const float   G_MS2           = 9.80665f;
+
+const int16_t AX_OFFSET = 1588;
+const int16_t AY_OFFSET = -450;
+const int16_t AZ_OFFSET = 3777;
+const int16_t GX_OFFSET = 18;
+const int16_t GY_OFFSET = -3;
+const int16_t GZ_OFFSET = 33;
+
+const float OFFSET_C = 0.00f;
+const float ALPHA    = 0.10f;
+
+const float HPF_CUTOFF_ACCEL_HZ = 0.5f;
+const float HPF_CUTOFF_VEL_HZ   = 1.0f;
+const int   RMS_WINDOW          = 64;
+
+const unsigned long VIB_INTERVAL_MS  = 100;   // 10 Hz
+const unsigned long TEMP_SAMPLE_MS   = 250;
+const int           TEMP_AVG_SAMPLES = 5;
+
+// ─────────────────────────────────────────────────────────────
+//  SPI BUS
+// ─────────────────────────────────────────────────────────────
+SPIClass spi_sd(HSPI);
+
+// ─────────────────────────────────────────────────────────────
+//  SENSOR OBJECTS
+// ─────────────────────────────────────────────────────────────
+MAX6675 thermocouple(PIN_SCK_MAX6675, PIN_CS_MAX6675, PIN_MISO_MAX6675);
+
+// ─────────────────────────────────────────────────────────────
+//  SEMAPHORES
+// ─────────────────────────────────────────────────────────────
+SemaphoreHandle_t xSpiSdMutex  = nullptr;
+SemaphoreHandle_t xSpiMaxMutex = nullptr;
+SemaphoreHandle_t xSerialMutex = nullptr;
+
+// ─────────────────────────────────────────────────────────────
+//  SHARED RESULT (ditulis task_sensor, dibaca task_logger)
+// ─────────────────────────────────────────────────────────────
+struct SensorResult {
+    uint32_t ms;
+    float    temp;
+    float    vrms;
+    int      cluster;
+    float    dist;
+    bool     anomaly;
+    uint16_t status;
+    uint16_t err;
+};
+SemaphoreHandle_t xResultMutex = nullptr;
+SensorResult      gResult      = {};
+
+// ─────────────────────────────────────────────────────────────
+//  STATE PIPELINE
+// ─────────────────────────────────────────────────────────────
+float rawTemp = NAN, calibratedTemp = NAN, stableTemp = NAN;
+float tempAccum = 0; int tempCount = 0;
+unsigned long lastTempSample = 0;
+
+float hpfAlphaAccel = 0.0f, hpfAlphaVel = 0.0f;
+
+float axRawPrev=0,ayRawPrev=0,azRawPrev=0;
+float axHpPrev=0, ayHpPrev=0, azHpPrev=0;
+float vx=0,vy=0,vz=0;
+float vxRawPrev=0,vyRawPrev=0,vzRawPrev=0;
+float vxHpPrev=0, vyHpPrev=0, vzHpPrev=0;
+float vtotSq[RMS_WINDOW];
+int   vtotIdx=0; bool vtotFull=false;
+
+unsigned long lastMicros = 0;
+
+// ─────────────────────────────────────────────────────────────
+//  CSV CONFIG (SD)
+// ─────────────────────────────────────────────────────────────
+static const char* LOG_FILE   = "/SensorLog.csv";
+static const char* CSV_HEADER = "ms,timestamp_boot_ms,temp,vrms,cluster,dist,anomaly,status,err\n";
+
+// ─────────────────────────────────────────────────────────────
+//  TASK HANDLES
+// ─────────────────────────────────────────────────────────────
+TaskHandle_t hTaskSensor = nullptr;
+TaskHandle_t hTaskLogger = nullptr;
+
+// ─────────────────────────────────────────────────────────────
+//  HELPERS
+// ─────────────────────────────────────────────────────────────
+void mpuWrite(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(reg); Wire.write(val);
+    Wire.endTransmission();
+}
+void mpuWriteOffset(uint8_t regH, int16_t val) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(regH);
+    Wire.write((val >> 8) & 0xFF);
+    Wire.write(val & 0xFF);
+    Wire.endTransmission();
+}
+bool mpuReadAccel(float &gx, float &gy, float &gz) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(0x3B);
+    if (Wire.endTransmission(false) != 0) return false;
+    Wire.requestFrom((int)MPU_ADDR, 6, (int)true);
+    if (Wire.available() < 6) return false;
+    int16_t rx = (Wire.read() << 8) | Wire.read();
+    int16_t ry = (Wire.read() << 8) | Wire.read();
+    int16_t rz = (Wire.read() << 8) | Wire.read();
+    gx = rx / ACCEL_LSB_PER_G;
+    gy = ry / ACCEL_LSB_PER_G;
+    gz = rz / ACCEL_LSB_PER_G;
+    return true;
+}
+inline float hpf(float x, float &xPrev, float &yPrev, float alpha) {
+    float y = alpha * (yPrev + x - xPrev);
+    xPrev = x; yPrev = y; return y;
+}
+
+int kmClassify(float stable_c, float v_rms, float* outDist) {
+    float x0 = (stable_c - KM_MEAN[0]) / KM_STD[0];
+    float x1 = (v_rms    - KM_MEAN[1]) / KM_STD[1];
+    int   best = 0; float bestDist = 1e30f;
+    for (int k = 0; k < KM_K; k++) {
+        float d0 = x0 - KM_CENTROIDS[k][0];
+        float d1 = x1 - KM_CENTROIDS[k][1];
+        float d  = sqrtf(d0*d0 + d1*d1);
+        if (d < bestDist) { bestDist = d; best = k; }
+    }
+    *outDist = bestDist;
+    return best;
+}
+
+void readTempSample() {
+    xSemaphoreTake(xSpiMaxMutex, portMAX_DELAY);
+    float t = thermocouple.readCelsius();
+    xSemaphoreGive(xSpiMaxMutex);
+
+    if (!isnan(t) && t >= 0 && t <= 1024) { tempAccum += t; tempCount++; }
+    if (tempCount >= TEMP_AVG_SAMPLES) {
+        rawTemp        = tempAccum / tempCount;
+        calibratedTemp = rawTemp + OFFSET_C;
+        if (isnan(stableTemp)) stableTemp = calibratedTemp;
+        else stableTemp = ALPHA * calibratedTemp + (1.0f - ALPHA) * stableTemp;
+        tempAccum = 0; tempCount = 0;
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  FORMAT + KIRIM JSON KE SERIAL
+// ─────────────────────────────────────────────────────────────
+// Prefix "DATA:" memudahkan Python memfilter baris debug lain.
+// Contoh output:
+//   DATA:{"ms":12345,"temp":30.45,"vrms":1.083,"cluster":0,"dist":0.1234,"anomaly":0,"status":1,"err":0}
+void sendSerialJSON(const SensorResult& r) {
+    char buf[200];
+    // Semua float dicetak dengan presisi tetap supaya parsing mudah
+    snprintf(buf, sizeof(buf),
+        "DATA:{\"ms\":%lu,\"temp\":%.2f,\"vrms\":%.3f,"
+        "\"cluster\":%d,\"dist\":%.4f,\"anomaly\":%d,"
+        "\"status\":%u,\"err\":%u}",
+        (unsigned long)r.ms,
+        r.temp, r.vrms,
+        r.cluster, r.dist, r.anomaly ? 1 : 0,
+        r.status, r.err
+    );
+    xSemaphoreTake(xSerialMutex, portMAX_DELAY);
+    Serial.println(buf);
+    xSemaphoreGive(xSerialMutex);
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 1 – SENSOR + INFERENSI  (Core 1, Priority 3)
+// ═════════════════════════════════════════════════════════════
+void task_sensor(void* pvParam) {
+    Serial.println("[SENSOR] Task started.");
+
+    // Hitung koefisien HPF
+    float dt0 = VIB_INTERVAL_MS / 1000.0f;
+    { float rc = 1.0f / (2.0f * PI * HPF_CUTOFF_ACCEL_HZ); hpfAlphaAccel = rc / (rc + dt0); }
+    { float rc = 1.0f / (2.0f * PI * HPF_CUTOFF_VEL_HZ);   hpfAlphaVel   = rc / (rc + dt0); }
+
+    // Init MPU6050
+    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+    Wire.setClock(400000);
+    mpuWrite(0x6B, 0x00); mpuWrite(0x1C, 0x00);
+    mpuWrite(0x1B, 0x00); mpuWrite(0x1A, 0x05);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    mpuWriteOffset(0x06, AX_OFFSET); mpuWriteOffset(0x08, AY_OFFSET); mpuWriteOffset(0x0A, AZ_OFFSET);
+    mpuWriteOffset(0x13, GX_OFFSET); mpuWriteOffset(0x15, GY_OFFSET); mpuWriteOffset(0x17, GZ_OFFSET);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    memset(vtotSq, 0, sizeof(vtotSq));
+    Serial.println("[SENSOR] MPU6050 + MAX6675 ready.");
+
+    lastMicros = micros();
+    TickType_t xLastWake = xTaskGetTickCount();
+
+    for (;;) {
+        unsigned long now = millis();
+        uint16_t err = ERR_NONE, stat = 0;
+
+        // --- Suhu ---
+        if (now - lastTempSample >= TEMP_SAMPLE_MS) {
+            lastTempSample = now;
+            readTempSample();
+        }
+
+        // --- Getaran ---
+        float gx, gy, gz;
+        if (mpuReadAccel(gx, gy, gz)) {
+            stat |= STATUS_SENSOR_OK;
+        } else {
+            err |= ERR_MPU6050_FAIL;
+            vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(VIB_INTERVAL_MS));
+            continue;
+        }
+
+        unsigned long mnow = micros();
+        float dt = (mnow - lastMicros) / 1e6f;
+        lastMicros = mnow;
+        if (dt <= 0 || dt > 1.0f) dt = VIB_INTERVAL_MS / 1000.0f;
+
+        float axR = gx*G_MS2, ayR = gy*G_MS2, azR = gz*G_MS2;
+        float axAC = hpf(axR, axRawPrev, axHpPrev, hpfAlphaAccel);
+        float ayAC = hpf(ayR, ayRawPrev, ayHpPrev, hpfAlphaAccel);
+        float azAC = hpf(azR, azRawPrev, azHpPrev, hpfAlphaAccel);
+
+        vx += axAC*dt; vy += ayAC*dt; vz += azAC*dt;
+        float vxf = hpf(vx, vxRawPrev, vxHpPrev, hpfAlphaVel);
+        float vyf = hpf(vy, vyRawPrev, vyHpPrev, hpfAlphaVel);
+        float vzf = hpf(vz, vzRawPrev, vzHpPrev, hpfAlphaVel);
+
+        float vxmm = vxf*1000.0f, vymm = vyf*1000.0f, vzmm = vzf*1000.0f;
+        float vtot = sqrtf(vxmm*vxmm + vymm*vymm + vzmm*vzmm);
+
+        vtotSq[vtotIdx] = vtot*vtot;
+        vtotIdx = (vtotIdx + 1) % RMS_WINDOW;
+        if (vtotIdx == 0) vtotFull = true;
+        int n = vtotFull ? RMS_WINDOW : vtotIdx;
+        float s = 0; for (int i=0;i<n;i++) s += vtotSq[i];
+        float meanSq = s/n; if (meanSq < 0) meanSq = 0;
+        float vrms = sqrtf(meanSq);
+
+        if (isnan(stableTemp)) {
+            vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(VIB_INTERVAL_MS));
+            continue;
+        }
+
+        // --- INFERENSI K-means ---
+        float dist;
+        int   cluster = kmClassify(stableTemp, vrms, &dist);
+        bool  over    = (dist > KM_THRESHOLD);
+        anomalyCounter = over ? (anomalyCounter + 1) : 0;
+        bool alarm     = (anomalyCounter >= ANOMALY_PERSIST);
+
+        if (ANOMALY_OUT_PIN >= 0) digitalWrite(ANOMALY_OUT_PIN, alarm ? HIGH : LOW);
+        if (alarm != alarmState) {
+            alarmState = alarm;
+            xSemaphoreTake(xSerialMutex, portMAX_DELAY);
+            Serial.println(alarm ? "[INFER] >>> ANOMALI <<<" : "[INFER] kembali NORMAL");
+            xSemaphoreGive(xSerialMutex);
+        }
+
+        // --- Tulis ke shared result ---
+        SensorResult res;
+        res.ms      = millis();          // ← millis() sejak boot
+        res.temp    = stableTemp;
+        res.vrms    = vrms;
+        res.cluster = cluster;
+        res.dist    = dist;
+        res.anomaly = alarm;
+        res.status  = stat;
+        res.err     = err;
+
+        if (xSemaphoreTake(xResultMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            gResult = res;
+            xSemaphoreGive(xResultMutex);
+        }
+
+        // Kirim JSON ke Serial (tiap sampel = 10 Hz)
+        sendSerialJSON(res);
+
+        vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(VIB_INTERVAL_MS));
+    }
+}
+
+// ═════════════════════════════════════════════════════════════
+//  TASK 2 – CSV LOGGER (SD)  (Core 1, Priority 2)  — 1 Hz
+//  Backup lokal ke SD. Python logger tetap jadi sumber utama DB.
+// ═════════════════════════════════════════════════════════════
+void task_logger(void* pvParam) {
+    Serial.println("[LOGGER] Task started.");
+
+    bool sd_ok = false;
+    xSemaphoreTake(xSpiSdMutex, portMAX_DELAY);
+    sd_ok = SD.begin(PIN_CS_SD, spi_sd);
+    xSemaphoreGive(xSpiSdMutex);
+
+    if (!sd_ok) {
+        xSemaphoreTake(xSerialMutex, portMAX_DELAY);
+        Serial.println("[LOGGER] SD init FAILED – logging ke Serial saja.");
+        xSemaphoreGive(xSerialMutex);
+        for (;;) vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+
+    xSemaphoreTake(xSerialMutex, portMAX_DELAY);
+    Serial.println("[LOGGER] SD OK.");
+    xSemaphoreGive(xSerialMutex);
+
+    xSemaphoreTake(xSpiSdMutex, portMAX_DELAY);
+    if (!SD.exists(LOG_FILE)) {
+        File f = SD.open(LOG_FILE, FILE_WRITE);
+        if (f) { f.print(CSV_HEADER); f.close(); }
+    }
+    xSemaphoreGive(xSpiSdMutex);
+
+    TickType_t xLastWake = xTaskGetTickCount();
+    for (;;) {
+        SensorResult snap;
+        if (xSemaphoreTake(xResultMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            snap = gResult;
+            xSemaphoreGive(xResultMutex);
+        } else {
+            vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        char row[160];
+        // Kolom ms: millis() saat sampel diambil
+        snprintf(row, sizeof(row),
+            "%lu,%.2f,%.3f,%d,%.4f,%d,%u,%u\n",
+            (unsigned long)snap.ms,
+            snap.temp, snap.vrms,
+            snap.cluster, snap.dist,
+            snap.anomaly ? 1 : 0,
+            snap.status, snap.err
+        );
+
+        xSemaphoreTake(xSpiSdMutex, portMAX_DELAY);
+        File f = SD.open(LOG_FILE, FILE_APPEND);
+        if (f) { f.print(row); f.close(); }
+        xSemaphoreGive(xSpiSdMutex);
+
+        vTaskDelayUntil(&xLastWake, pdMS_TO_TICKS(1000));
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  SETUP
+// ─────────────────────────────────────────────────────────────
+void setup() {
+    Serial.begin(115200);
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    Serial.println("\n=================================================");
+    Serial.println("  ESP32-S3  |  INFERENSI K-MEANS + SERIAL JSON");
+    Serial.println("  Output: DATA:{...} tiap 100ms (10 Hz)");
+    Serial.println("  Python logger -> database");
+    Serial.println("=================================================\n");
+
+    pinMode(PIN_CS_SD,      OUTPUT); digitalWrite(PIN_CS_SD,      HIGH);
+    pinMode(PIN_CS_MAX6675, OUTPUT); digitalWrite(PIN_CS_MAX6675, HIGH);
+    if (ANOMALY_OUT_PIN >= 0) { pinMode(ANOMALY_OUT_PIN, OUTPUT); digitalWrite(ANOMALY_OUT_PIN, LOW); }
+
+    spi_sd.begin(PIN_SCK_SD, PIN_MISO_SD, PIN_MOSI_SD, PIN_CS_SD);
+
+    xSpiSdMutex   = xSemaphoreCreateMutex();
+    xSpiMaxMutex  = xSemaphoreCreateMutex();
+    xSerialMutex  = xSemaphoreCreateMutex();
+    xResultMutex  = xSemaphoreCreateMutex();
+    configASSERT(xSpiSdMutex && xSpiMaxMutex && xSerialMutex && xResultMutex);
+
+    xTaskCreatePinnedToCore(task_sensor, "sensor", 8192, nullptr, 3, &hTaskSensor, 1);
+    xTaskCreatePinnedToCore(task_logger, "logger", 8192, nullptr, 2, &hTaskLogger, 1);
+
+    Serial.println("[SETUP] Tasks created. Waiting sensor warmup...");
+}
+
+void loop() { vTaskDelay(portMAX_DELAY); }

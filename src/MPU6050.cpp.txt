@@ -1,0 +1,286 @@
+#include <Wire.h>
+#include "MPU6050.h"
+
+#define SDA_PIN 4
+#define SCL_PIN 5
+
+MPU6050 mpu;
+
+// ================= SAMPLING =================
+const unsigned long sampleIntervalMs = 100; // 10 ms = 1000 Hz
+unsigned long lastSampleTime = 0;
+unsigned long sampleNumber = 0;
+
+// ================= OFFSET IMU_ZERO =================
+// Ganti sesuai hasil IMU_Zero kamu
+int16_t axOffset = 1588;
+int16_t ayOffset = -450;
+int16_t azOffset = 3777;
+
+int16_t gxOffset = 18;
+int16_t gyOffset = -3;
+int16_t gzOffset = 33;
+
+// ================= DATA RAW =================
+int16_t ax, ay, az;
+int16_t gx, gy, gz;
+
+// ================= KONVERSI =================
+const float accelScale = 16384.0; // MPU6050 ±2g
+const float G = 9.80665;          // gravitasi m/s^2
+const float DT = sampleIntervalMs / 1000.0;
+
+// ================= FILTER DC / GRAVITASI =================
+// Moving average untuk menghilangkan komponen DC
+const int WINDOW_SIZE = 100; // 100 sampel pada 100 Hz = 1 detik
+
+float axBuffer[WINDOW_SIZE];
+float ayBuffer[WINDOW_SIZE];
+float azBuffer[WINDOW_SIZE];
+float vBuffer[WINDOW_SIZE];
+
+int bufferIndex = 0;
+int bufferCount = 0;
+
+float axSum = 0;
+float aySum = 0;
+float azSum = 0;
+float vSumSq = 0;
+
+// ================= VELOCITY =================
+float vx = 0;
+float vy = 0;
+float vz = 0;
+
+// ================= HIGH-PASS FILTER (HPF) =================
+// Filter HPF orde-1 standar (RC filter digital), diterapkan 2x:
+//   1) Pada velocity, untuk membuang drift hasil integrasi noise/bias.
+//   2) Pada accel (ax_ms2 dkk), untuk membuang slow-wander/bias yang
+//      tidak tertangkap oleh moving-average DC removal.
+//
+// Cutoff frequency menentukan batas: komponen di bawah fc dianggap
+// "drift" dan dibuang, komponen di atas fc dianggap getaran asli
+// dan dipertahankan. Getaran mesin biasanya >= beberapa Hz, jadi
+// fc 1-2 Hz aman untuk membuang drift tanpa memotong getaran asli.
+//
+// alpha = RC / (RC + dt), dengan RC = 1 / (2*pi*fc)
+const float HPF_CUTOFF_HZ_VEL   = 1.0;  // cutoff untuk velocity HPF
+const float HPF_CUTOFF_HZ_ACCEL = 0.5;  // cutoff untuk accel HPF (lebih rendah, lebih halus)
+
+float velHpfAlpha;
+float accelHpfAlpha;
+
+// State HPF velocity: y[n-1] dan x[n-1] per sumbu
+float vxHpfPrevIn = 0, vxHpfPrevOut = 0;
+float vyHpfPrevIn = 0, vyHpfPrevOut = 0;
+float vzHpfPrevIn = 0, vzHpfPrevOut = 0;
+
+// State HPF accel: y[n-1] dan x[n-1] per sumbu
+float axHpfPrevIn = 0, axHpfPrevOut = 0;
+float ayHpfPrevIn = 0, ayHpfPrevOut = 0;
+float azHpfPrevIn = 0, azHpfPrevOut = 0;
+
+// Fungsi HPF orde-1 generik: y[n] = alpha * (y[n-1] + x[n] - x[n-1])
+float highPassFilter(float xn, float &prevIn, float &prevOut, float alpha)
+{
+  float yn = alpha * (prevOut + xn - prevIn);
+  prevIn = xn;
+  prevOut = yn;
+  return yn;
+}
+
+void setup()
+{
+  Serial.begin(115200);
+  delay(1000);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(400000);
+
+  mpu.initialize();
+
+  if (!mpu.testConnection())
+  {
+    Serial.println("MPU6050 tidak terdeteksi. Cek kabel SDA/SCL/VCC/GND.");
+    while (1)
+      ;
+  }
+
+  // Set range sensor
+  mpu.setFullScaleAccelRange(MPU6050_ACCEL_FS_2);
+  mpu.setFullScaleGyroRange(MPU6050_GYRO_FS_250);
+
+  // Masukkan offset hasil IMU_Zero
+  mpu.setXAccelOffset(axOffset);
+  mpu.setYAccelOffset(ayOffset);
+  mpu.setZAccelOffset(azOffset);
+
+  mpu.setXGyroOffset(gxOffset);
+  mpu.setYGyroOffset(gyOffset);
+  mpu.setZGyroOffset(gzOffset);
+
+  // Inisialisasi buffer
+  for (int i = 0; i < WINDOW_SIZE; i++)
+  {
+    axBuffer[i] = 0;
+    ayBuffer[i] = 0;
+    azBuffer[i] = 0;
+    vBuffer[i] = 0;
+  }
+
+  delay(1000);
+
+  // Hitung koefisien HPF dari cutoff frequency
+  // RC = 1 / (2*pi*fc) ; alpha = RC / (RC + dt)
+  {
+    float rcVel = 1.0 / (2.0 * PI * HPF_CUTOFF_HZ_VEL);
+    velHpfAlpha = rcVel / (rcVel + DT);
+
+    float rcAccel = 1.0 / (2.0 * PI * HPF_CUTOFF_HZ_ACCEL);
+    accelHpfAlpha = rcAccel / (rcAccel + DT);
+  }
+
+  // Header CSV
+  Serial.println("sample,time_ms,ax_g,ay_g,az_g,ax_ms2,ay_ms2,az_ms2,vx_mm_s,vy_mm_s,vz_mm_s,v_total_mm_s,v_rms_mm_s");
+}
+
+void loop()
+{
+  unsigned long currentTime = millis();
+
+  if (currentTime - lastSampleTime >= sampleIntervalMs)
+  {
+    lastSampleTime = currentTime;
+
+    // Baca MPU6050
+    mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+
+    // Konversi raw ke g
+    float ax_g = ax / accelScale;
+    float ay_g = ay / accelScale;
+    float az_g = az / accelScale;
+
+    // ================= MOVING AVERAGE UNTUK DC REMOVAL =================
+    // Kurangi nilai lama dari sum
+    axSum -= axBuffer[bufferIndex];
+    aySum -= ayBuffer[bufferIndex];
+    azSum -= azBuffer[bufferIndex];
+
+    // Masukkan nilai baru ke buffer
+    axBuffer[bufferIndex] = ax_g;
+    ayBuffer[bufferIndex] = ay_g;
+    azBuffer[bufferIndex] = az_g;
+
+    // Tambahkan nilai baru ke sum
+    axSum += ax_g;
+    aySum += ay_g;
+    azSum += az_g;
+
+    if (bufferCount < WINDOW_SIZE)
+    {
+      bufferCount++;
+    }
+
+    float axMean = axSum / bufferCount;
+    float ayMean = aySum / bufferCount;
+    float azMean = azSum / bufferCount;
+
+    // Hilangkan komponen DC/gravitasi
+    float ax_ac_g = ax_g - axMean;
+    float ay_ac_g = ay_g - ayMean;
+    float az_ac_g = az_g - azMean;
+
+    // Konversi g ke m/s^2
+    float ax_ms2_raw = ax_ac_g * G;
+    float ay_ms2_raw = ay_ac_g * G;
+    float az_ms2_raw = az_ac_g * G;
+
+    // ================= HPF PADA ACCEL =================
+    // Membuang slow-wander/bias yang lolos dari moving-average DC
+    // removal, sebelum nilai ini diintegrasikan jadi velocity.
+    float ax_ms2 = highPassFilter(ax_ms2_raw, axHpfPrevIn, axHpfPrevOut, accelHpfAlpha);
+    float ay_ms2 = highPassFilter(ay_ms2_raw, ayHpfPrevIn, ayHpfPrevOut, accelHpfAlpha);
+    float az_ms2 = highPassFilter(az_ms2_raw, azHpfPrevIn, azHpfPrevOut, accelHpfAlpha);
+
+    // ================= INTEGRASI KE VELOCITY =================
+    vx += ax_ms2 * DT;
+    vy += ay_ms2 * DT;
+    vz += az_ms2 * DT;
+
+    // ================= HPF PADA VELOCITY =================
+    // Menggantikan "driftCorrection" sederhana (vx *= 0.98) dengan
+    // HPF orde-1 yang time constant-nya jelas (lihat HPF_CUTOFF_HZ_VEL),
+    // supaya drift dari integrasi noise dibuang lebih cepat dan
+    // konsisten, tanpa memotong getaran asli di atas cutoff.
+    vx = highPassFilter(vx, vxHpfPrevIn, vxHpfPrevOut, velHpfAlpha);
+    vy = highPassFilter(vy, vyHpfPrevIn, vyHpfPrevOut, velHpfAlpha);
+    vz = highPassFilter(vz, vzHpfPrevIn, vzHpfPrevOut, velHpfAlpha);
+
+    // Konversi m/s ke mm/s
+    float vx_mm_s = vx * 1000.0;
+    float vy_mm_s = vy * 1000.0;
+    float vz_mm_s = vz * 1000.0;
+
+    // Magnitudo total velocity
+    float v_total_mm_s = sqrt(
+        vx_mm_s * vx_mm_s +
+        vy_mm_s * vy_mm_s +
+        vz_mm_s * vz_mm_s);
+
+    // ================= RMS VELOCITY =================
+    // Hapus nilai lama dari sum square
+    vSumSq -= vBuffer[bufferIndex] * vBuffer[bufferIndex];
+
+    // Masukkan nilai baru ke buffer
+    vBuffer[bufferIndex] = v_total_mm_s;
+
+    // Tambahkan nilai baru ke sum square
+    vSumSq += v_total_mm_s * v_total_mm_s;
+
+    // Jaga-jaga: floating point rounding bisa bikin vSumSq sedikit < 0
+    // saat seharusnya 0, yang membuat sqrt() menghasilkan NaN.
+    float meanSq = vSumSq / bufferCount;
+    if (meanSq < 0) meanSq = 0;
+
+    float v_rms_mm_s = sqrt(meanSq);
+
+    // Geser index buffer
+    bufferIndex++;
+    if (bufferIndex >= WINDOW_SIZE)
+    {
+      bufferIndex = 0;
+    }
+
+    // Jangan kirim data sebelum buffer cukup stabil
+    if (bufferCount >= WINDOW_SIZE)
+    {
+      Serial.print(sampleNumber);
+      Serial.print(",");
+      Serial.print(currentTime);
+      Serial.print(",");
+      Serial.print(ax_g, 5);
+      Serial.print(",");
+      Serial.print(ay_g, 5);
+      Serial.print(",");
+      Serial.print(az_g, 5);
+      Serial.print(",");
+      Serial.print(ax_ms2, 5);
+      Serial.print(",");
+      Serial.print(ay_ms2, 5);
+      Serial.print(",");
+      Serial.print(az_ms2, 5);
+      Serial.print(",");
+      Serial.print(vx_mm_s, 3);
+      Serial.print(",");
+      Serial.print(vy_mm_s, 3);
+      Serial.print(",");
+      Serial.print(vz_mm_s, 3);
+      Serial.print(",");
+      Serial.print(v_total_mm_s, 3);
+      Serial.print(",");
+      Serial.println(v_rms_mm_s, 3);
+
+      sampleNumber++;
+    }
+  }
+}

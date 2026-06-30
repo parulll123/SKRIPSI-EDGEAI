@@ -1,0 +1,90 @@
+#include <Arduino.h>
+#include "max6675.h"
+
+// =====================
+// PIN MAX6675
+// =====================
+int thermoDO  = 41;
+int thermoCS  = 16;
+int thermoCLK = 39;
+
+MAX6675 thermocouple(thermoCLK, thermoCS, thermoDO);
+
+// =====================
+// KALIBRASI & FILTER
+// =====================
+// Berdasarkan pengujian cutter:
+// MAX6675 rata-rata sekitar 28.65 C
+// Thermogun sekitar 28.05 C
+// Offset = 28.05 - 28.65 = -0.60 C
+const float OFFSET_C = -0.00;
+
+// Filter halus
+const float ALPHA = 0.10;
+
+float stableTemp = NAN;
+
+const unsigned long SEND_INTERVAL = 2000;
+unsigned long lastSendTime = 0;
+
+float readAverageCelsius(int jumlahSampel) {
+  float total = 0;
+  int validCount = 0;
+
+  for (int i = 0; i < jumlahSampel; i++) {
+    float t = thermocouple.readCelsius();
+
+    if (!isnan(t) && t >= 0 && t <= 1024) {
+      total += t;
+      validCount++;
+    }
+
+    delay(250); // MAX6675 jangan dibaca terlalu cepat
+  }
+
+  if (validCount == 0) {
+    return NAN;
+  }
+
+  return total / validCount;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // Header CSV
+  Serial.println("millis_esp32,raw_c,offset_c,calibrated_c,stable_c");
+}
+
+void loop() {
+  if (millis() - lastSendTime >= SEND_INTERVAL) {
+    lastSendTime = millis();
+
+    float rawTemp = readAverageCelsius(5);
+
+    if (!isnan(rawTemp)) {
+      float calibratedTemp = rawTemp + OFFSET_C;
+
+      if (isnan(stableTemp)) {
+        stableTemp = calibratedTemp;
+      } else {
+        stableTemp = (ALPHA * calibratedTemp) + ((1.0 - ALPHA) * stableTemp);
+      }
+
+      // Kirim format CSV murni ke komputer
+      Serial.print(millis());
+      Serial.print(",");
+      Serial.print(rawTemp, 2);
+      Serial.print(",");
+      Serial.print(OFFSET_C, 2);
+      Serial.print(",");
+      Serial.print(calibratedTemp, 2);
+      Serial.print(",");
+      Serial.println(stableTemp, 2);
+      // Serial.print(",");
+      // Serial.print(,2);
+
+    }
+  }
+}
