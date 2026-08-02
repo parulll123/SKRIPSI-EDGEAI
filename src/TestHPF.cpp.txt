@@ -1,0 +1,210 @@
+/**
+ * ============================================================
+ *  TEST HPF GETARAN — 10 SAMPEL (Serial Monitor)
+ * ============================================================
+ *  Tujuan  : Mengambil 10 data hasil filter High-Pass (HPF)
+ *            untuk sinyal getaran (accel & velocity) SAJA,
+ *            diambil langsung dari pipeline firmware utama
+ *            (task_sensor), lalu ditampilkan di Serial Monitor.
+ *
+ *  Pipeline yang diuji:
+ *   1. Baca accel mentah MPU6050 (raw I2C, sudah dikalibrasi
+ *      offset via register 0x06-0x17)
+ *   2. HPF accel (cutoff 0.5 Hz) -> percepatan AC (tanpa DC/gravitasi)
+ *   3. Integrasi Euler -> kecepatan (velocity)
+ *   4. HPF velocity (cutoff 1.0 Hz) -> hilangkan drift integrasi
+ *   5. Konversi ke mm/s, hitung magnitude vtot
+ *
+ *  Hardware : MPU6050 (I2C, SDA=4, SCL=5) — sesuai firmware asli
+ *  Sampling : 100 ms (10 Hz), berhenti otomatis setelah 10 sampel
+ * ============================================================
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <math.h>
+
+// ─────────────────────────────────────────────────────────────
+//  PIN I2C (sama seperti firmware utama)
+// ─────────────────────────────────────────────────────────────
+#define PIN_I2C_SDA 4
+#define PIN_I2C_SCL 5
+
+// ─────────────────────────────────────────────────────────────
+//  PARAMETER SENSOR / FILTER (identik dengan firmware utama)
+// ─────────────────────────────────────────────────────────────
+const uint8_t MPU_ADDR        = 0x68;
+const float   ACCEL_LSB_PER_G = 16384.0f;
+const float   G_MS2           = 9.80665f;
+
+const int16_t AX_OFFSET = 1588;
+const int16_t AY_OFFSET = -450;
+const int16_t AZ_OFFSET = 3777;
+const int16_t GX_OFFSET = 18;
+const int16_t GY_OFFSET = -3;
+const int16_t GZ_OFFSET = 33;
+
+const float HPF_CUTOFF_ACCEL_HZ = 0.5f;
+const float HPF_CUTOFF_VEL_HZ   = 1.0f;
+
+const unsigned long VIB_INTERVAL_MS = 100;   // 10 Hz
+const int           JUMLAH_SAMPEL   = 10;    // ambil 10 data saja
+
+// ─────────────────────────────────────────────────────────────
+//  STATE FILTER
+// ─────────────────────────────────────────────────────────────
+float hpfAlphaAccel = 0.0f, hpfAlphaVel = 0.0f;
+
+float axRawPrev = 0, ayRawPrev = 0, azRawPrev = 0;
+float axHpPrev  = 0, ayHpPrev  = 0, azHpPrev  = 0;
+
+float vx = 0, vy = 0, vz = 0;
+float vxRawPrev = 0, vyRawPrev = 0, vzRawPrev = 0;
+float vxHpPrev  = 0, vyHpPrev  = 0, vzHpPrev  = 0;
+
+unsigned long lastMicros = 0;
+int sampelKe = 0;
+bool sudahMulai = false;   // true setelah user kirim sesuatu ke Serial Monitor
+
+// ─────────────────────────────────────────────────────────────
+//  HELPER – MPU6050 (raw I2C), identik dengan firmware utama
+// ─────────────────────────────────────────────────────────────
+void mpuWrite(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(reg); Wire.write(val);
+    Wire.endTransmission();
+}
+
+void mpuWriteOffset(uint8_t regH, int16_t val) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(regH);
+    Wire.write((val >> 8) & 0xFF);
+    Wire.write(val & 0xFF);
+    Wire.endTransmission();
+}
+
+bool mpuReadAccel(float &gx, float &gy, float &gz) {
+    Wire.beginTransmission(MPU_ADDR);
+    Wire.write(0x3B);
+    if (Wire.endTransmission(false) != 0) return false;
+    Wire.requestFrom((int)MPU_ADDR, 6, (int)true);
+    if (Wire.available() < 6) return false;
+    int16_t rx = (Wire.read() << 8) | Wire.read();
+    int16_t ry = (Wire.read() << 8) | Wire.read();
+    int16_t rz = (Wire.read() << 8) | Wire.read();
+    gx = rx / ACCEL_LSB_PER_G;
+    gy = ry / ACCEL_LSB_PER_G;
+    gz = rz / ACCEL_LSB_PER_G;
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  HELPER – High-Pass Filter (identik dengan firmware utama)
+// ─────────────────────────────────────────────────────────────
+inline float hpf(float x, float &xPrev, float &yPrev, float alpha) {
+    float y = alpha * (yPrev + x - xPrev);
+    xPrev = x; yPrev = y; return y;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  SETUP
+// ─────────────────────────────────────────────────────────────
+void setup() {
+    Serial.begin(115200);
+    while (!Serial) delay(10);
+
+    Serial.println("\n=======================================================");
+    Serial.println("  TEST HPF GETARAN — 10 SAMPEL");
+    Serial.println("  Sensor : MPU6050 (I2C SDA=4 SCL=5)");
+    Serial.println("=======================================================\n");
+
+    // Hitung koefisien HPF (sama seperti task_sensor)
+    float dt0 = VIB_INTERVAL_MS / 1000.0f;
+    { float rc = 1.0f / (2.0f * PI * HPF_CUTOFF_ACCEL_HZ); hpfAlphaAccel = rc / (rc + dt0); }
+    { float rc = 1.0f / (2.0f * PI * HPF_CUTOFF_VEL_HZ);   hpfAlphaVel   = rc / (rc + dt0); }
+
+    // Init MPU6050 via raw I2C (identik dengan firmware utama)
+    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+    Wire.setClock(400000);
+    mpuWrite(0x6B, 0x00);   // wake up
+    mpuWrite(0x1C, 0x00);   // accel range ±2g
+    mpuWrite(0x1B, 0x00);   // gyro range ±250 dps
+    mpuWrite(0x1A, 0x05);   // DLPF
+    delay(100);
+    mpuWriteOffset(0x06, AX_OFFSET); mpuWriteOffset(0x08, AY_OFFSET); mpuWriteOffset(0x0A, AZ_OFFSET);
+    mpuWriteOffset(0x13, GX_OFFSET); mpuWriteOffset(0x15, GY_OFFSET); mpuWriteOffset(0x17, GZ_OFFSET);
+    delay(100);
+
+    lastMicros = micros();
+
+    Serial.println("[INFO] Filter HPF sudah berjalan di background (menstabilkan diri dari drift awal).");
+    Serial.println("[INFO] Ketik apa saja lalu tekan Enter di Serial Monitor untuk MULAI merekam 10 sampel...\n");
+}
+
+// ─────────────────────────────────────────────────────────────
+//  LOOP
+//  - Filter HPF tetap dihitung setiap 100 ms walau belum "mulai",
+//    supaya transien/drift awal MPU6050 sudah habis sebelum direkam.
+//  - Begitu ada input apa pun di Serial Monitor -> mulai rekam
+//    10 sampel lalu berhenti.
+// ─────────────────────────────────────────────────────────────
+void loop() {
+    // Cek trigger dari Serial Monitor
+    if (!sudahMulai && Serial.available() > 0) {
+        while (Serial.available() > 0) Serial.read();   // bersihkan buffer input
+        sudahMulai = true;
+        Serial.println("\n[MULAI] Merekam 10 sampel HPF getaran...");
+        Serial.println("[TIP]   Naikkan intensitas getaran sensor secara bertahap selama 10 sampel ini");
+        Serial.println("        agar Vtot terlihat naik terus (mis. mulai ~1 mm/s lalu meningkat).\n");
+        Serial.println("No |  axHP(m/s2)  ayHP(m/s2)  azHP(m/s2) |  vxHP(mm/s)  vyHP(mm/s)  vzHP(mm/s) | Vtot(mm/s)");
+        Serial.println("---+--------------------------------------+---------------------------------------+-----------");
+    }
+
+    if (sudahMulai && sampelKe >= JUMLAH_SAMPEL) {
+        Serial.println("\n[SELESAI] 10 sampel HPF getaran sudah diambil.");
+        while (true) delay(1000);   // stop di sini
+    }
+
+    float gx, gy, gz;
+    if (!mpuReadAccel(gx, gy, gz)) {
+        Serial.println("[ERROR] Gagal membaca MPU6050.");
+        delay(VIB_INTERVAL_MS);
+        return;
+    }
+
+    unsigned long mnow = micros();
+    float dt = (mnow - lastMicros) / 1e6f;
+    lastMicros = mnow;
+    if (dt <= 0 || dt > 1.0f) dt = VIB_INTERVAL_MS / 1000.0f;
+
+    // Konversi ke m/s^2
+    float axR = gx * G_MS2, ayR = gy * G_MS2, azR = gz * G_MS2;
+
+    // HPF tahap 1: percepatan (hilangkan komponen gravitasi/DC)
+    float axAC = hpf(axR, axRawPrev, axHpPrev, hpfAlphaAccel);
+    float ayAC = hpf(ayR, ayRawPrev, ayHpPrev, hpfAlphaAccel);
+    float azAC = hpf(azR, azRawPrev, azHpPrev, hpfAlphaAccel);
+
+    // Integrasi Euler -> kecepatan
+    vx += axAC * dt;
+    vy += ayAC * dt;
+    vz += azAC * dt;
+
+    // HPF tahap 2: kecepatan (hilangkan drift integrasi)
+    float vxf = hpf(vx, vxRawPrev, vxHpPrev, hpfAlphaVel);
+    float vyf = hpf(vy, vyRawPrev, vyHpPrev, hpfAlphaVel);
+    float vzf = hpf(vz, vzRawPrev, vzHpPrev, hpfAlphaVel);
+
+    // Konversi ke mm/s
+    float vxmm = vxf * 1000.0f, vymm = vyf * 1000.0f, vzmm = vzf * 1000.0f;
+    float vtot = sqrtf(vxmm*vxmm + vymm*vymm + vzmm*vzmm);
+
+    // Hanya cetak & hitung sampel setelah trigger "mulai" diterima
+    if (sudahMulai) {
+        sampelKe++;
+        Serial.printf("%2d | %10.4f  %10.4f  %10.4f | %10.4f  %10.4f  %10.4f | %9.4f\n",
+                      sampelKe, axAC, ayAC, azAC, vxmm, vymm, vzmm, vtot);
+    }
+
+    delay(VIB_INTERVAL_MS);
+}
